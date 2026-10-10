@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { timingSafeEqual, randomBytes, createHash } from 'node:crypto';
+import { format as utilFormat } from 'node:util';
 import forge from 'node-forge';
 import qrcodeTerminal from 'qrcode-terminal';
 import { Terminal } from '@oh-my-pi/pi-utils/vterm';
@@ -239,13 +240,46 @@ export function startRemoteHost(meta: RemoteMeta = {}): RemoteHostHandle {
   const rows = process.stdout.rows || 24;
   const vt = new Terminal({ cols, rows, scrollback: 100 });
 
+  // Bun's console.* writes straight to the fd and bypasses a monkey-patched
+  // process.stdout.write, so the mirror would stay blank if we only patched
+  // stdout. Tee both: raw stdout writes (working bar, editor ANSI) AND every
+  // console method, applying ONLCR so a lone \n returns to column 0 in the vt
+  // exactly as a cooked TTY does for the real screen.
+  const teeToVt = (str: string): void => {
+    try {
+      vt.write(str.replace(/(?<!\r)\n/g, '\r\n'));
+    } catch {}
+  };
+
   const origStdoutWrite = process.stdout.write.bind(process.stdout);
   process.stdout.write = (chunk: unknown, ...args: unknown[]): boolean => {
-    try {
-      const str = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
-      vt.write(str);
-    } catch {}
+    const str = typeof chunk === 'string' ? chunk : Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    teeToVt(str);
     return (origStdoutWrite as Function)(chunk, ...args);
+  };
+
+  const origConsole = {
+    log: console.log.bind(console),
+    info: console.info.bind(console),
+    warn: console.warn.bind(console),
+    error: console.error.bind(console),
+    debug: console.debug.bind(console),
+    clear: console.clear.bind(console),
+  };
+  const teeConsole = (orig: (...a: unknown[]) => void) => (...a: unknown[]): void => {
+    teeToVt(utilFormat(...a) + '\n');
+    orig(...a);
+  };
+  console.log = teeConsole(origConsole.log);
+  console.info = teeConsole(origConsole.info);
+  console.warn = teeConsole(origConsole.warn);
+  console.error = teeConsole(origConsole.error);
+  console.debug = teeConsole(origConsole.debug);
+  console.clear = (): void => {
+    try {
+      vt.write('\x1b[2J\x1b[H');
+    } catch {}
+    origConsole.clear();
   };
 
   const dashboardPage = pwaDashboardHtml();
@@ -272,10 +306,14 @@ export function startRemoteHost(meta: RemoteMeta = {}): RemoteHostHandle {
   }
 
   const port = Number(process.env.BEURRE_REMOTE_PORT) || 8765;
+  // TLS is on by default. BEURRE_REMOTE_NO_TLS=1 serves plain HTTP/WS for use
+  // behind a TLS-terminating tunnel (e.g. cloudflared/ngrok) or local testing;
+  // the PWA page auto-selects ws:// vs wss:// from its own origin protocol.
+  const noTls = process.env.BEURRE_REMOTE_NO_TLS === '1';
   const server = Bun.serve<ClientData, undefined>({
     port,
     hostname: '0.0.0.0',
-    tls: { key: creds.keyPem, cert: creds.certPem },
+    ...(noTls ? {} : { tls: { key: creds.keyPem, cert: creds.certPem } }),
     fetch(req: Request, srv: Server): Response | undefined {
       const url = new URL(req.url);
 
@@ -432,8 +470,8 @@ export function startRemoteHost(meta: RemoteMeta = {}): RemoteHostHandle {
     }
   }, 100);
 
-  const url = `wss://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
-  const dashboardUrl = `https://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
+  const url = `${noTls ? 'ws' : 'wss'}://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
+  const dashboardUrl = `${noTls ? 'http' : 'https'}://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
 
   // Print startup box and QR codes
   console.log('\n┌────────────────────────────────────────────────────────┐');
@@ -455,6 +493,12 @@ export function startRemoteHost(meta: RemoteMeta = {}): RemoteHostHandle {
       clearInterval(timer);
       server.stop();
       process.stdout.write = origStdoutWrite;
+      console.log = origConsole.log;
+      console.info = origConsole.info;
+      console.warn = origConsole.warn;
+      console.error = origConsole.error;
+      console.debug = origConsole.debug;
+      console.clear = origConsole.clear;
       activeHost = undefined;
     },
     setBusy(busy: boolean) {

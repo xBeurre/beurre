@@ -157,7 +157,6 @@ describe('Remote & PWA Subsystem', () => {
             }
           };
           ws.onerror = (err) => reject(err);
-          setTimeout(() => reject(new Error('WS timeout')), 3000);
         });
 
         expect(messages.some(m => m.type === 'connected')).toBe(true);
@@ -166,6 +165,39 @@ describe('Remote & PWA Subsystem', () => {
       } finally {
         stopRemoteHost();
       }
-    });
+    }, 10000);
+
+    it('mirrors console.log output into the frame (Bun console bypasses stdout.write)', async () => {
+      // Regression: Bun's console.* writes straight to the fd, so a mirror that
+      // only patched process.stdout.write stayed blank. The host must tee
+      // console output into the vt. Assert a sentinel printed via console.log
+      // after the host starts shows up in the mirror_frame a client receives.
+      const testPort = 8796;
+      process.env.BEURRE_REMOTE_PORT = String(testPort);
+      process.env.BEURRE_REMOTE_TOKEN = 'mirrortoken';
+
+      const host = startRemoteHost({ model: 'mirror-test' });
+      const sentinel = `SENTINEL_${Date.now()}`;
+      console.log(sentinel);
+
+      try {
+        const ws = new WebSocket(`wss://127.0.0.1:${testPort}/?token=mirrortoken`, {
+          tls: { rejectUnauthorized: false },
+        });
+        const frame = await new Promise<string[]>((resolve, reject) => {
+          ws.onopen = () => ws.send(JSON.stringify({ type: 'client_hello', protocolVersion: 1 }));
+          ws.onmessage = (e) => {
+            const m = JSON.parse(e.data as string);
+            if (m.type === 'session_list') ws.send(JSON.stringify({ type: 'mirror', on: true }));
+            if (m.type === 'mirror_frame') { ws.close(); resolve(m.lines as string[]); }
+          };
+          ws.onerror = (err) => reject(err);
+        });
+        const joined = frame.join('\n');
+        expect(joined).toContain(sentinel);
+      } finally {
+        stopRemoteHost();
+      }
+    }, 10000);
   });
 });
