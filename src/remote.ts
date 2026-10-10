@@ -29,6 +29,8 @@ export interface RemoteHostHandle {
   dashboardUrl: string;
   fingerprint: string;
   port: number;
+  /** (Re)print the pairing QR + full URL to the real terminal. */
+  showPairing(): void;
   stop(): void;
   setBusy(busy: boolean): void;
   setMeta(meta: Partial<RemoteMeta>): void;
@@ -473,22 +475,34 @@ export function startRemoteHost(meta: RemoteMeta = {}): RemoteHostHandle {
   const url = `${noTls ? 'ws' : 'wss'}://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
   const dashboardUrl = `${noTls ? 'http' : 'https'}://${ip}:${port}/?token=${creds.token}&fp=${creds.fingerprint}`;
 
-  // Print startup box and QR codes
-  console.log('\n┌────────────────────────────────────────────────────────┐');
-  console.log('│         🧈 BEURRE REMOTE - PWA & NATIVE HOST           │');
-  console.log(`│ Mobile App URL: ${dashboardUrl.padEnd(38)} │`);
-  console.log(`│ SHA256 Pin:     ${creds.fingerprint.slice(0, 16)}...${creds.fingerprint.slice(-8)}         │`);
-  console.log('└────────────────────────────────────────────────────────┘');
-  console.log('Scan with your phone to open & install the PWA:');
-  try {
-    qrcodeTerminal.generate(dashboardUrl, { small: true }, (qr: string) => console.log(qr));
-  } catch {}
+  // Print pairing info to the REAL terminal via origConsole so the big QR and
+  // the token-bearing URL don't get teed into the phone mirror. The URL is
+  // printed on its own line, never inside a width-boxed/truncated cell, so the
+  // user can always read or copy the whole thing including the token + fp.
+  const showPairing = (): void => {
+    const out = origConsole.log;
+    out('\n\x1b[38;2;250;204;21m┌─ 🧈 Beurre Remote (PWA & Host) ─┐\x1b[0m');
+    out(`\x1b[38;2;250;204;21m│\x1b[0m Status: \x1b[32m● running\x1b[0m`);
+    out(`\x1b[38;2;250;204;21m│\x1b[0m Pin:    sha256:${creds.fingerprint.slice(0, 16)}...`);
+    out('\x1b[38;2;250;204;21m└─────────────────────────────────┘\x1b[0m');
+    out('\nScan this QR with your phone camera to open & install the PWA:\n');
+    try {
+      qrcodeTerminal.generate(dashboardUrl, { small: true }, (qr: string) => out(qr));
+    } catch {}
+    out('\n…or type this URL into your phone browser (same Wi-Fi):\n');
+    out(`  \x1b[4m${dashboardUrl}\x1b[0m\n`);
+    if (!noTls) {
+      out('\x1b[2mFirst visit shows a one-time "not secure" warning (self-signed cert) — tap Advanced → Proceed.\x1b[0m\n');
+    }
+  };
+  showPairing();
 
   const handle: RemoteHostHandle = {
     url,
     dashboardUrl,
     fingerprint: creds.fingerprint,
     port,
+    showPairing,
     stop() {
       clearInterval(timer);
       server.stop();

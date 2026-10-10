@@ -1455,18 +1455,9 @@ export async function startRepl(initialModel?: string, options: StartReplOptions
               console.log(`\n${renderToast('Remote host was not running.', false)}\n`);
             }
           } else if (existing) {
-            console.log('\n' + box({
-              title: 'Beurre Remote (PWA & Host)',
-              width: Math.min(termWidth(), 72),
-              lines: [
-                `${b.bold('Status:')}   ${b.green('● running')}`,
-                `${b.bold('PWA URL:')}  ${existing.dashboardUrl}`,
-                `${b.bold('App URL:')}  ${existing.url}`,
-                `${b.bold('Pin:')}      sha256:${existing.fingerprint.slice(0, 16)}...`,
-                '',
-                `${colors.dim}Open the PWA URL in your phone browser, or run /remote off to stop.${colors.reset}`,
-              ],
-            }).join('\n') + '\n');
+            // Reprint the full URL + QR (never truncated) so a phone can pair
+            // without restarting.
+            existing.showPairing();
           } else {
             try {
               const host = startRemoteHost({ model: agent.getModel(), cwd: agent.getCwd(), sessionId: agent.getSessionId() });
