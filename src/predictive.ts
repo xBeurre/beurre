@@ -11,6 +11,12 @@ export interface SlashCommandInfo {
 export const SLASH_COMMANDS: SlashCommandInfo[] = [
   // Session & Cloud
   {
+    command: '/remote',
+    argsHint: '[off]',
+    description: 'Start or stop the mobile PWA terminal remote control server',
+    category: 'Mobile',
+  },
+  {
     command: '/new',
     argsHint: '[model]',
     description: 'Start a fresh session bound to model & synced with Supabase',

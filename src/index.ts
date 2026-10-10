@@ -1,4 +1,5 @@
 import { startRepl } from './repl.ts';
+import { startRemoteHost } from './remote.ts';
 import { BEURRE_VERSION } from './config.ts';
 import { BeurreAgent } from './agent.ts';
 import { BeurreLoopRunner } from './loop.ts';
@@ -50,6 +51,7 @@ async function main(): Promise<void> {
   let selectedModel: string | undefined;
   let selectedEffort: string | undefined;
   let maxIterations: number | undefined;
+  let isRemote = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -62,6 +64,10 @@ async function main(): Promise<void> {
     if (arg === '-v' || arg === '--version') {
       console.log(`beurre v${BEURRE_VERSION}`);
       process.exit(0);
+    }
+    if (arg === '--remote' || arg === '--pocket-pi') {
+      isRemote = true;
+      continue;
     }
 
     if (arg === '--max' || arg === '--max-iterations') {
@@ -257,6 +263,14 @@ async function main(): Promise<void> {
     console.error(`Pipe a prompt (echo "task" | ${b.gold('beurre')}) or pass ${b.gold('-p "task"')}.`);
     process.exit(1);
   }
+  if (isRemote) {
+    try {
+      startRemoteHost({ model: selectedModel });
+    } catch (err: unknown) {
+      console.error(b.red(`Failed to start remote host: ${err}`));
+    }
+  }
+
 
   await startRepl(selectedModel, {
     isBoosted: selectedEffort === 'max',

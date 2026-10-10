@@ -171,6 +171,7 @@ Within the interactive REPL (`beurre`):
 | `/quit` | Exit Beurre |
 | `/exit` | Exit Beurre |
 | `/copy` | Copy the last assistant response to clipboard |
+| `/remote [off]` | Start or stop the mobile PWA terminal remote control server |
 | `/diff` | Show diffs from the last turn or working tree |
 | `/undo` | Drop the last exchange |
 | `/thinking [mode]` | Show the last reasoning block, or set how thinking is displayed |

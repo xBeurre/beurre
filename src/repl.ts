@@ -26,6 +26,7 @@ import {
   renderErrorCard,
   renderToast,
 } from './theme.ts';
+import { startRemoteHost, stopRemoteHost, getRemoteHost } from './remote.ts';
 import { SLASH_COMMANDS, getPredictiveMatches, formatPredictiveHints, suggestCommand } from './predictive.ts';
 import {
   fetchWhoami,
@@ -1442,6 +1443,41 @@ export async function startRepl(initialModel?: string, options: StartReplOptions
           console.log(`\n  ${colors.dim}Screen buffer cleared. Active session preserved (${messages.length} messages in memory). Use /new to start a fresh session.${colors.reset}\n`);
           break;
         }
+        case '/remote':
+        case '/pocket-pi': {
+          const existing = getRemoteHost();
+          const action = rest.toLowerCase();
+          if (action === 'off' || action === 'stop') {
+            if (existing) {
+              stopRemoteHost();
+              console.log(`\n${renderToast('Remote host stopped.', true)}\n`);
+            } else {
+              console.log(`\n${renderToast('Remote host was not running.', false)}\n`);
+            }
+          } else if (existing) {
+            console.log('\n' + box({
+              title: 'Beurre Remote (PWA & Host)',
+              width: Math.min(termWidth(), 72),
+              lines: [
+                `${b.bold('Status:')}   ${b.green('● running')}`,
+                `${b.bold('PWA URL:')}  ${existing.dashboardUrl}`,
+                `${b.bold('App URL:')}  ${existing.url}`,
+                `${b.bold('Pin:')}      sha256:${existing.fingerprint.slice(0, 16)}...`,
+                '',
+                `${colors.dim}Open the PWA URL in your phone browser, or run /remote off to stop.${colors.reset}`,
+              ],
+            }).join('\n') + '\n');
+          } else {
+            try {
+              const host = startRemoteHost({ model: agent.getModel(), cwd: agent.getCwd(), sessionId: agent.getSessionId() });
+              console.log(`\n${renderToast(`Beurre Remote PWA started on ${host.dashboardUrl}`, true)}\n`);
+            } catch (err: unknown) {
+              console.log(renderErrorCard('Beurre Remote failed to start', String(err)));
+            }
+          }
+          break;
+        }
+
 
         case '/help': {
           console.log('\n' + formatPredictiveHints(SLASH_COMMANDS) + '\n');
@@ -1578,6 +1614,7 @@ export async function startRepl(initialModel?: string, options: StartReplOptions
     };
 
     try {
+      getRemoteHost()?.setBusy(true);
       await agent.runTurn(
         promptToRun,
         {
@@ -1712,6 +1749,7 @@ export async function startRepl(initialModel?: string, options: StartReplOptions
       }
     } finally {
       workingBar.stop();
+      getRemoteHost()?.setBusy(false);
       activeAbortController = null;
       activeWorkingBar = null;
     }
