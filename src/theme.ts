@@ -82,6 +82,76 @@ export const b = {
   subagentBadge: (name: string) => `${colors.bgButterMelt}${colors.bold} ${name} ${colors.reset}`,
 };
 
+/** Plain terminal content: no cursor movement, OSC links/clipboard, or bidi overrides. */
+export function sanitizeTerminalText(text: string, allowStyles = false): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    .replace(/(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|$)/g, '')
+    .replace(/(?:\x1b[P^_]|\x90|\x98|\x9e|\x9f)[\s\S]*?(?:\x1b\\|\x9c|$)/g, '')
+    .replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, (seq) =>
+      allowStyles && colorEnabled() && /^\x1b\[[\d;]*m$/.test(seq) ? seq : '')
+    .replace(/\x1b(?!\[[\d;]*m)[ -/]*[@-~]?/g, '')
+    .replace(/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+    .replace(/\t/g, '    ');
+}
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+/** Lossless display-width wrapping, including SGR styles and wide/combining characters. */
+export function wrapTerminalText(text: string, width: number, wordWrap = true): string[] {
+  const limit = Math.max(2, Math.floor(width));
+  type Cell = { text: string; width: number; style: string };
+  const result: string[] = [];
+  let style = '';
+  const render = (cells: Cell[]): string => {
+    let out = '';
+    let active = '';
+    for (const cell of cells) {
+      if (cell.style !== active) {
+        if (active) out += colors.reset;
+        out += cell.style;
+        active = cell.style;
+      }
+      out += cell.text;
+    }
+    return out + (active ? colors.reset : '');
+  };
+  for (const line of sanitizeTerminalText(text, true).split('\n')) {
+    let row: Cell[] = [];
+    let used = 0;
+    for (const part of line.split(/(\x1b\[[\d;]*m)/g)) {
+      if (/^\x1b\[[\d;]*m$/.test(part)) {
+        style = part === '\x1b[0m' || part === '\x1b[m' ? '' : style + part;
+        continue;
+      }
+      for (const { segment } of graphemes.segment(part)) {
+        const cell = { text: segment, width: stringWidth(segment), style };
+        while (used + cell.width > limit && row.length) {
+          let cut = row.length;
+          if (wordWrap) {
+            for (let i = row.length - 1; i > 0; i--) {
+              if (/^\s+$/.test(row[i].text)) { cut = i + 1; break; }
+            }
+          }
+          result.push(render(row.slice(0, cut)));
+          row = row.slice(cut);
+          used = row.reduce((sum, c) => sum + c.width, 0);
+        }
+        row.push(cell);
+        used += cell.width;
+      }
+    }
+    result.push(render(row));
+  }
+  return result;
+}
+
+const singleLine = (text: string): string => sanitizeTerminalText(text).replace(/\n/g, ' ');
+
+function durationLabel(durationMs?: number): string {
+  return durationMs === undefined ? '' : `[${durationMs >= 1000 ? (durationMs / 1000).toFixed(1) + 's' : durationMs + 'ms'}]`;
+}
+
 export function getGitBranch(cwd: string): string | null {
   try {
     const branch = execSync('git rev-parse --abbrev-ref HEAD 2>/dev/null', {
@@ -108,7 +178,7 @@ export function getGitStatus(cwd: string): { branch: string | null; isDirty: boo
 
 export function formatShortCwd(cwd: string): string {
   const home = os.homedir();
-  if (cwd.startsWith(home)) {
+  if (cwd === home || cwd.startsWith(home + path.sep)) {
     return '~' + cwd.slice(home.length);
   }
   return cwd;
@@ -157,16 +227,29 @@ export const LOGO_GUTTER = 3 + Math.max(...BUTTER_MARK.map((r) => stringWidth(r)
 export function banner(version = BEURRE_VERSION, model = 'glm-5-3-flash', cwd = process.cwd(), effort = 'high'): string {
   const width = Math.max(20, termWidth());
   const git = getGitStatus(cwd);
-  const gitTag = git.branch ? `  ${git.branch}${git.isDirty ? '*' : ''}` : '';
-  const modelName = getModelDisplayName(model);
+  const gitTag = git.branch ? `  ${singleLine(git.branch)}${git.isDirty ? '*' : ''}` : '';
+  const modelName = singleLine(getModelDisplayName(model));
+  const effortName = singleLine(effort);
   const wordmark = `${colors.bold}${colors.butterGold}beurre${colors.reset}`;
   const separator = `${colors.mutedBox}·${colors.reset}`;
-
-  // Keep startup chrome compact and inline. The old banner used a three-row
-  // logo and independently right-aligned columns, leaving a large empty gulf
-  // in wide terminals and making the prompt feel unlike the compact OMP UI.
-  const headline = ` ${wordmark} ${colors.dim}v${version}${colors.reset}  ${separator}  ${colors.butterCream}${truncate(modelName, Math.max(8, width - 38))}${colors.reset}  ${separator}  ${colors.dim}${effort}${colors.reset}`;
-  const context = ` ${colors.dim}${truncate(`${formatShortCwd(cwd)}${gitTag}`, Math.max(6, width - 1))}${colors.reset}`;
+  const metadata = `${colors.butterCream}${modelName}${colors.reset} ${separator} ${colors.dim}${effortName}${colors.reset}`;
+  const headlineTiers = [
+    ` ${wordmark} ${colors.dim}v${singleLine(version)}${colors.reset}  ${separator}  ${metadata}`,
+    ` ${wordmark} ${separator} ${metadata}`,
+  ];
+  const headline = headlineTiers.find((line) => stringWidth(line) <= width);
+  const cwdName = singleLine(formatShortCwd(cwd));
+  // Below the single-headline threshold, give the model its own row instead
+  // of silently losing the effort at the right edge. Keep /help whole.
+  if (!headline) {
+    return [
+      ` ${wordmark} ${separator} ${colors.dim}${truncate(effortName, width - 11)}${colors.reset}`,
+      ` ${colors.butterCream}${truncate(modelName, width - 1)}${colors.reset}`,
+      columns(` ${colors.dim}${compactPath(cwdName, width - 8)}${colors.reset}`, `${colors.dim}/help${colors.reset}`, width),
+    ].join('\n');
+  }
+  const visibleGit = truncate(gitTag, Math.floor(width / 3));
+  const context = ` ${colors.dim}${compactPath(cwdName, width - 1 - stringWidth(visibleGit))}${visibleGit}${colors.reset}`;
 
   // Pick a complete hint tier; never slice a command name at the right edge.
   const hintTiers = [
@@ -175,131 +258,104 @@ export function banner(version = BEURRE_VERSION, model = 'glm-5-3-flash', cwd = 
     'Type a task.  /menu  /help',
     '/menu  /help',
   ];
-  const hints = hintTiers.find((h) => h.length + 1 <= width) ?? '/help';
-  const fit = (line: string): string => truncate(line, Math.max(1, width));
-  return [fit(headline), fit(context), fit(`${colors.dim} ${hints}${colors.reset}`)].join('\n');
+  const hints = hintTiers.find((h) => stringWidth(h) + 1 <= width) ?? '/help';
+  return [headline, truncate(context, width), `${colors.dim} ${hints}${colors.reset}`].join('\n');
+}
+
+function compactPath(value: string, width: number): string {
+  if (stringWidth(value) <= width) return value;
+  // Preserve the project name, the useful part of a deeply nested cwd.
+  const chars = Array.from(value);
+  let suffix = '';
+  while (chars.length && stringWidth(chars[chars.length - 1] + suffix) <= width - 1) suffix = chars.pop()! + suffix;
+  return '…' + suffix;
 }
 
 export function renderErrorCard(title: string, message: string): string {
-  const cols = Math.min(process.stdout.columns || 80, 80);
-  const header = ` ${truncate(title, Math.max(8, cols - 6))} `;
-  const borderLen = Math.max(0, cols - header.length - 4);
-
-  const top = `${colors.red}╭──${colors.bold}${header}${colors.reset}${colors.red}${'─'.repeat(borderLen)}╮${colors.reset}`;
-  const bottom = `${colors.red}╰${'─'.repeat(cols - 2)}╯${colors.reset}`;
-
-  // A message line wider than the frame wraps, and every overlay then erases
-  // by logical line count, so the whole screen drifts for the rest of the
-  // session. Truncate here, once, for every error card in the app.
-  const lines = message.split('\n').map((l) => `${colors.red}│${colors.reset}  ${truncate(l, cols - 4)}`);
-  return `\n${top}\n${lines.join('\n')}\n${bottom}\n`;
+  const cols = Math.max(20, Math.min(termWidth(), 100));
+  const label = truncate(singleLine(title), cols - 6);
+  const top = `${colors.red}╭─ ${colors.bold}${label}${colors.reset}${colors.red} ${'─'.repeat(cols - stringWidth(label) - 5)}╮${colors.reset}`;
+  const body = stringWidth(singleLine(title)) > cols - 6 ? `${title}\n${message}` : message;
+  const lines = wrapTerminalText(sanitizeTerminalText(body), cols - 4)
+    .map((line) => `${colors.red}│${colors.reset} ${line}`);
+  return `\n${top}\n${lines.join('\n')}\n${colors.red}╰${'─'.repeat(cols - 2)}╯${colors.reset}\n`;
 }
 
 export function renderToast(message: string, isSuccess = true): string {
   const icon = isSuccess ? `${colors.green}✔${colors.reset}` : `${colors.red}✖${colors.reset}`;
-  return `${colors.bgGray} ${icon} ${colors.bold}${message} ${colors.reset}`;
+  return wrapTerminalText(sanitizeTerminalText(message), Math.max(16, termWidth() - 4))
+    .map((line, i) => `${i === 0 ? ` ${icon} ` : '   '}${colors.bold}${line}${colors.reset}`).join('\n');
 }
 
 export function formatUserMessageCard(prompt: string): string {
-  const badge = `${colors.dim}YOU${colors.reset}`;
   const chevron = `${colors.butterGold}${colors.bold}❯${colors.reset}`;
-  const lines = prompt.split('\n');
-  if (lines.length === 1) {
-    return `\n${chevron} ${colors.bold}${colors.white}${prompt}${colors.reset}  ${badge}\n`;
-  }
-  const formatted = lines
-    .map((l, i) => (i === 0
-      ? `${chevron} ${colors.bold}${colors.white}${l}${colors.reset}`
-      : `  ${colors.dim}│${colors.reset} ${colors.bold}${colors.white}${l}${colors.reset}`))
-    .join('\n');
-  return `\n${formatted}  ${badge}\n`;
+  const lines = wrapTerminalText(sanitizeTerminalText(prompt), Math.max(18, termWidth() - 2));
+  return `\n${chevron} ${colors.dim}YOU${colors.reset}\n${lines.map((line) => `  ${colors.white}${line}${colors.reset}`).join('\n')}\n`;
 }
 
 export function formatAgentHeader(model: string, effort?: string): string {
-  const modelDisplayName = getModelDisplayName(model);
-  const effortBadge = effort
-    ? ` ${colors.dim}· effort: ${colors.butterPale}${effort}${colors.reset}`
-    : '';
-  return `\n${colors.butterGold}${colors.bold}BEURRE${colors.reset} ${colors.dim}[${colors.butterCream}${modelDisplayName}${colors.dim}]${colors.reset}${effortBadge}\n\n`;
+  const metadata = [singleLine(getModelDisplayName(model)), effort ? singleLine(effort) : ''].filter(Boolean).join(' · ');
+  const label = `${colors.butterGold}${colors.bold}● BEURRE${colors.reset}`;
+  const header = `${label} ${colors.dim}· ${metadata}${colors.reset}`;
+  if (stringWidth(header) <= termWidth()) return `\n${header}\n`;
+  return `\n${label}\n${wrapTerminalText(metadata, Math.max(18, termWidth() - 2)).map((line) => `  ${colors.dim}${line}${colors.reset}`).join('\n')}\n`;
 }
 
 export function formatToolCall(name: string, args: Record<string, unknown>, durationMs?: number): string {
-  // Tool arguments arrive as untrusted JSON from the model, so every field is
-  // narrowed through a guard rather than asserted. `str` is the single place
-  // that decides what a scalar is allowed to be.
+  const width = Math.max(20, termWidth());
   const str = (key: string) => {
     const v = args[key];
-    return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '';
+    return sanitizeTerminalText(typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
   };
+  const tools: Record<string, [string, string]> = {
+    bash: ['Bash', colors.toolBash], read: ['Read', colors.toolRead],
+    write: ['Write', colors.toolWrite], edit: ['Edit', colors.toolEdit],
+    web_search: ['Search', colors.toolSearch], subagent_run: ['Subagent', colors.toolSubagent],
+    generate_image: ['ImageGen', colors.toolImage],
+  };
+  const [label, tint] = Object.hasOwn(tools, name) ? tools[name] : [singleLine(name), colors.butterMelt];
   let detail = '';
   switch (name) {
-    case 'bash':
-      detail = `${colors.bold}${colors.white}${str('command')}${colors.reset}`;
-      break;
-    case 'read':
-      detail = `${colors.cyan}${str('path')}${str('offset') ? `:${str('offset')}` : ''}${colors.reset}`;
-      break;
+    case 'bash': detail = str('command'); break;
+    case 'read': detail = str('path') + (str('offset') ? `:${str('offset')}` : ''); break;
     case 'write':
-      detail = `${colors.cyan}${str('path')}${colors.reset}`;
-      break;
-    case 'edit':
-      detail = `${colors.green}${str('path')}${colors.reset}`;
-      break;
-    case 'web_search':
-      detail = `${colors.italic}${colors.butterCream}"${str('query')}"${colors.reset}`;
-      break;
-    case 'subagent_run':
-      detail = `${b.subagentBadge(str('subagent'))} ${colors.dim}→${colors.reset} ${colors.butterPale}${str('task').slice(0, 50)}${colors.reset}`;
-      break;
-    case 'generate_image':
-      detail = `${colors.italic}${colors.butterPale}"${str('prompt').slice(0, 50)}"${colors.reset}`;
-      break;
-    default:
-      detail = JSON.stringify(args).slice(0, 60);
-      break;
+    case 'edit': detail = str('path'); break;
+    case 'web_search': detail = str('query'); break;
+    case 'subagent_run': detail = [str('subagent'), str('task')].filter(Boolean).join(' · '); break;
+    case 'generate_image': detail = str('prompt'); break;
+    default: detail = sanitizeTerminalText(JSON.stringify(args));
   }
-
-  const timing = durationMs !== undefined
-    ? ` ${colors.dim}[${durationMs >= 1000 ? (durationMs / 1000).toFixed(1) + 's' : durationMs + 'ms'}]${colors.reset}`
-    : '';
-
-  switch (name) {
-    case 'bash':
-      return `${colors.bold}${colors.toolBash}Bash${colors.reset}(${detail})${timing}`;
-    case 'read':
-      return `${colors.bold}${colors.toolRead}Read${colors.reset}(${detail})${timing}`;
-    case 'write':
-      return `${colors.bold}${colors.toolWrite}Write${colors.reset}(${detail})${timing}`;
-    case 'edit':
-      return `${colors.bold}${colors.toolEdit}Edit${colors.reset}(${detail})${timing}`;
-    case 'web_search':
-      return `${colors.bold}${colors.toolSearch}Search${colors.reset}(${detail})${timing}`;
-    case 'subagent_run':
-      return `${colors.bold}${colors.toolSubagent}Subagent${colors.reset}(${detail})${timing}`;
-    case 'generate_image':
-      return `${colors.bold}${colors.toolImage}ImageGen${colors.reset}(${detail})${timing}`;
-    default:
-      return `${colors.butterMelt}●${colors.reset} ${b.bold(name)}(${b.dim(detail)})${timing}`;
-  }
+  const timing = durationLabel(durationMs);
+  const header = `${colors.bold}${tint}${label}${colors.reset}`;
+  const inline = `${header}(${detail ? `${colors.butterCream}${detail}${colors.reset}` : ''})${timing ? ` ${colors.dim}${timing}${colors.reset}` : ''}`;
+  if (!detail.includes('\n') && stringWidth(inline) <= width) return inline;
+  const lines = wrapTerminalText(`${header}${timing ? ` ${colors.dim}${timing}${colors.reset}` : ''}`, width);
+  // Long commands and paths are useful information, not disposable chrome.
+  lines.push(...wrapTerminalText(detail, width - 4).map((line) => `  ${colors.mutedBox}│${colors.reset} ${colors.butterCream}${line}${colors.reset}`));
+  return lines.join('\n');
 }
 
 export function formatToolResult(output: string, isError = false, durationMs?: number): string {
-  const cols = Math.max(20, process.stdout.columns || 80);
-  const icon = isError ? `${colors.red}✖ Error: ${colors.reset}` : `${colors.green}└─ ✔ ${colors.reset}`;
-  const firstLine = output.trim().split('\n')[0] || '(empty)';
-  const remaining = output.trim().split('\n').length - 1;
-  const more = remaining > 0 ? ` ${colors.dim}(+${remaining} more lines)${colors.reset}` : '';
-  const timing = durationMs !== undefined
-    ? ` ${colors.dim}[${durationMs >= 1000 ? (durationMs / 1000).toFixed(1) + 's' : durationMs + 'ms'}]${colors.reset}`
-    : '';
-
-  const maxPreview = Math.max(10, cols - 24);
-  const safeFirstLine = truncate(firstLine, maxPreview);
-
-  const preview = isError
-    ? `${colors.red}${safeFirstLine}${colors.reset}`
-    : `${colors.gray}${safeFirstLine}${colors.reset}`;
-  return `  ${icon}${preview}${more}${timing}`;
+  const width = Math.max(20, termWidth());
+  const timing = durationLabel(durationMs);
+  const clean = sanitizeTerminalText(output).replace(/\n+$/, '') || '(empty)';
+  const source = clean.split('\n');
+  const tint = isError ? colors.red : colors.gray;
+  if (!isError && source.length === 1) {
+    const inline = `  ${colors.green}└─ ✔${colors.reset} ${tint}${source[0]}${colors.reset}${timing ? ` ${colors.dim}${timing}${colors.reset}` : ''}`;
+    if (stringWidth(inline) <= width) return inline;
+  }
+  const label = isError ? '✖ Error' : '└─ ✔';
+  const lines = wrapTerminalText(`  ${isError ? colors.red : colors.green}${label}${colors.reset}${timing ? ` ${colors.dim}${timing}${colors.reset}` : ''}`, width);
+  // Successful output is a preview with the final result always visible.
+  // Errors retain every line, including a remedy or path at the end.
+  const preview = !isError && source.length > 3
+    ? [...source.slice(0, 2), `… (+${source.length - 3} more lines)`, source[source.length - 1]]
+    : source;
+  for (const raw of preview) {
+    lines.push(...wrapTerminalText(raw, width - 4).map((line) => `  ${colors.mutedBox}│${colors.reset} ${tint}${line}${colors.reset}`));
+  }
+  return lines.join('\n');
 }
 
 
@@ -374,176 +430,78 @@ export interface WorkingBarRenderOptions {
 }
 
 export function formatWorkingPromptBar(options: WorkingBarRenderOptions = {}): string[] {
-  const terminalCols = options.cols || (process.stdout.columns || 80);
-  const cols = Math.max(20, terminalCols);
-  const stripAnsi = (str: string) => str.replace(/\x1b\[[0-9;]*m/g, '');
+  const cols = Math.max(20, options.cols || termWidth());
+  const frame = truncate(sanitizeTerminalText(options.spinnerFrame || `${colors.butterGold}⠋${colors.reset}`, true).replace(/\n/g, ' '), 4);
+  const status = truncate(singleLine(options.statusText || 'Whipping up solution...'), cols - stringWidth(frame) - 2);
+  const statusLine = `${frame} ${colors.butterCream}${status}${colors.reset}`;
+  const rule = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
+  const footer = workingFooter(options, cols);
+  if (!options.interactive) return [rule, statusLine, rule, footer];
 
-  const frame = options.spinnerFrame || `${colors.butterGold}⠋${colors.reset}`;
-  const rawStatus = options.statusText || 'Whipping up solution...';
-  const prefix = `${frame} ${colors.butterCream}`;
-  const suffix = `${colors.reset}`;
-  const prefixLen = stripAnsi(prefix).length;
-  const maxStatusLen = Math.max(1, cols - prefixLen - 2);
+  const defaultPlaceholder = 'Type a message to steer agent (Esc to cancel)...';
+  const placeholder = !options.placeholder || options.placeholder === defaultPlaceholder
+    ? [defaultPlaceholder, 'Type to steer · Enter to send', 'Type to steer…'].find((text) => stringWidth(text) <= cols - 3)!
+    : singleLine(options.placeholder);
+  const text = options.inputBuffer
+    ? steeringViewport(options.inputBuffer, options.cursor ?? options.inputBuffer.length, cols).text
+    : truncate(placeholder, cols - 3);
+  const prompt = `${colors.butterGold}${colors.bold}>${colors.reset} ${options.inputBuffer ? colors.white : colors.darkGray}${text}${colors.reset}`;
+  return [statusLine, rule, prompt, rule, footer];
+}
 
-  let displayedStatus = rawStatus;
-  if (stringWidth(displayedStatus) > maxStatusLen) {
-    displayedStatus = truncate(displayedStatus, maxStatusLen);
-  }
-  let statusLine = `${prefix}${displayedStatus}${suffix}`;
-  while (stringWidth(statusLine) > cols && displayedStatus.length > 1) {
-    displayedStatus = truncate(displayedStatus, Math.max(1, stringWidth(displayedStatus) - 2));
-    statusLine = `${prefix}${displayedStatus}${suffix}`;
-  }
-
-  // Model & footer metadata
-  const modelName = options.model ? getModelDisplayName(options.model) : 'Beurre';
-  const effortTag = options.effort ? options.effort.toLowerCase() : 'high';
-  const quotaTag = options.quotaText
-    ? (options.quotaText.includes('\x1b') ? options.quotaText : `${colors.cyan}${options.quotaText}${colors.reset}`)
-    : '';
-  const userTag = options.user ? `${colors.butterCream}${options.user}${colors.reset}` : '';
-
-  // Interactive steering prompt bar mode (Claude Code / OMP standard)
-  if (options.interactive) {
-    const line0 = statusLine;
-    const line1 = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
-
-    // Line 2: interactive prompt line
-    const promptPrefix = `${colors.butterGold}${colors.bold}>${colors.reset} `;
-    const isBufferEmpty = !options.inputBuffer || options.inputBuffer.length === 0;
-    const defaultPlaceholder = 'Type a message to steer agent (Esc to cancel)...';
-    const placeholderText = options.placeholder || defaultPlaceholder;
-
-    let inputLine = '';
-    if (isBufferEmpty) {
-      const maxPlaceCols = Math.max(5, cols - 3);
-      const text = placeholderText.length > maxPlaceCols
-        ? placeholderText.slice(0, maxPlaceCols - 1) + '…'
-        : placeholderText;
-      inputLine = `${promptPrefix}${colors.darkGray}${text}${colors.reset}`;
-    } else {
-      const maxTextCols = Math.max(5, cols - 3);
-      const buf = options.inputBuffer!;
-      const cur = options.cursor !== undefined
-        ? Math.max(0, Math.min(options.cursor, buf.length))
-        : buf.length;
-      let displayText = buf;
-      if (buf.length > maxTextCols) {
-        if (cur < maxTextCols - 1) {
-          displayText = buf.slice(0, maxTextCols - 1) + '…';
-        } else if (cur > buf.length - (maxTextCols - 1)) {
-          const startIdx = buf.length - (maxTextCols - 1);
-          displayText = '…' + buf.slice(startIdx);
-        } else {
-          const windowSize = maxTextCols - 2;
-          const startIdx = cur - Math.floor(windowSize / 2);
-          const endIdx = startIdx + windowSize;
-          displayText = '…' + buf.slice(startIdx, endIdx) + '…';
-        }
+function workingFooter(options: WorkingBarRenderOptions, cols: number): string {
+  const model = singleLine(options.model ? getModelDisplayName(options.model) : 'Beurre');
+  const effort = singleLine(options.effort?.toLowerCase() || 'high');
+  const user = singleLine(options.user || '');
+  const quota = singleLine(options.quotaText || '');
+  const hints = options.interactive
+    ? ['esc to cancel • enter to steer • shift+tab effort', 'esc cancel · enter steer · ⇧tab effort', 'esc cancel · enter steer', 'esc cancel · ↵ steer', 'esc cancel']
+    : ['esc to interrupt  •  ctrl+c cancel', 'esc interrupt · ctrl+c cancel', 'esc interrupt', 'esc cancel'];
+  const metadata = [[user, model, effort, quota], [model, effort, quota], [model, effort]]
+    .map((parts) => parts.filter(Boolean).join(' · '));
+  metadata.push(`${model} ${effort}`);
+  for (const hint of hints) {
+    for (const detail of metadata) {
+      if (stringWidth(hint) + stringWidth(detail) + 2 <= cols) {
+        return columns(`${colors.dim}${hint}${colors.reset}`, `${colors.butterCream}${detail}${colors.reset}`, cols);
       }
-      inputLine = `${promptPrefix}${colors.bold}${colors.white}${displayText}${colors.reset}`;
     }
-
-    const line3 = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
-
-    // Line 4: footer with responsive compaction
-    let leftStatus = `${colors.dim}esc to cancel • enter to steer • shift+tab effort${colors.reset}`;
-    let rightParts = [userTag, modelName, effortTag, quotaTag].filter(Boolean);
-    let rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-
-    let leftLen = stripAnsi(leftStatus).length;
-    let rightLen = stripAnsi(rightStatus).length;
-
-    if (leftLen + rightLen + 2 > cols) {
-      leftStatus = `${colors.dim}esc cancel  •  enter steer  •  shift+tab${colors.reset}`;
-      leftLen = stripAnsi(leftStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      rightParts = [modelName, effortTag, quotaTag].filter(Boolean);
-      rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-      rightLen = stripAnsi(rightStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      leftStatus = `${colors.dim}esc cancel  •  enter steer${colors.reset}`;
-      leftLen = stripAnsi(leftStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      rightParts = [modelName, effortTag].filter(Boolean);
-      rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-      rightLen = stripAnsi(rightStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      leftStatus = `${colors.dim}esc cancel${colors.reset}`;
-      leftLen = stripAnsi(leftStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      rightParts = [modelName];
-      rightStatus = rightParts.join('');
-      rightLen = stripAnsi(rightStatus).length;
-    }
-    if (leftLen + rightLen + 2 > cols) {
-      const maxModelLen = Math.max(3, cols - leftLen - 3);
-      rightStatus = modelName.length > maxModelLen ? modelName.slice(0, maxModelLen - 1) + '…' : modelName;
-      rightLen = stripAnsi(rightStatus).length;
-    }
-
-    const padStatus = Math.max(1, cols - leftLen - rightLen);
-    let line4 = `${leftStatus}${' '.repeat(padStatus)}${rightStatus}`;
-    if (stringWidth(line4) > cols) {
-      line4 = truncate(line4, cols);
-    }
-
-    return [line0, line1, inputLine, line3, line4];
   }
+  // The smallest tier still names the cancel action and the current effort.
+  const hint = 'esc cancel';
+  const effortTag = truncate(effort, Math.max(3, cols - 14));
+  const detail = `${truncate(model, cols - stringWidth(hint) - stringWidth(effortTag) - 3)} ${effortTag}`;
+  return columns(`${colors.dim}${hint}${colors.reset}`, `${colors.butterCream}${detail}${colors.reset}`, cols);
+}
 
-  // Classic 4-line bar (top divider, status, middle divider, footer)
-  const line0 = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
-  const line1 = statusLine;
-  const line2 = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
+/** The prompt and cursor use exactly the same horizontal viewport. */
+function steeringViewport(input: string, cursor: number, cols: number): { text: string; cursorCol: number } {
+  const clean = singleLine(input);
+  const before = singleLine(input.slice(0, Math.max(0, Math.min(cursor, input.length))));
+  const cells = Array.from(graphemes.segment(clean), ({ segment, index }) => ({ text: segment, index, width: stringWidth(segment) }));
+  const cur = cells.filter((cell) => cell.index < before.length).length;
+  const budget = Math.max(5, cols - 3);
+  if (stringWidth(clean) <= budget) return { text: clean, cursorCol: 3 + stringWidth(before) };
+  let start = 0;
+  let beforeWidth = cells.slice(0, cur).reduce((sum, cell) => sum + cell.width, 0);
+  while (start < cur && beforeWidth + (start ? 1 : 0) > budget - 1) beforeWidth -= cells[start++].width;
+  let end = start;
+  let used = start ? 1 : 0;
+  while (end < cells.length && used + cells[end].width + (end + 1 < cells.length ? 1 : 0) <= budget) used += cells[end++].width;
+  return {
+    text: (start ? '…' : '') + cells.slice(start, end).map((cell) => cell.text).join('') + (end < cells.length ? '…' : ''),
+    cursorCol: Math.min(cols, 3 + (start ? 1 : 0) + beforeWidth),
+  };
+}
 
-  let leftStatus = `${colors.dim}esc to interrupt  •  ctrl+c cancel${colors.reset}`;
-  let rightParts = [userTag, modelName, effortTag, quotaTag].filter(Boolean);
-  let rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-
-  let leftLen = stripAnsi(leftStatus).length;
-  let rightLen = stripAnsi(rightStatus).length;
-
-  if (leftLen + rightLen + 2 > cols) {
-    leftStatus = `${colors.dim}esc interrupt  •  ctrl+c${colors.reset}`;
-    leftLen = stripAnsi(leftStatus).length;
+function adjacentGrapheme(input: string, cursor: number, direction: -1 | 1): number {
+  let previous = 0;
+  for (const { index } of graphemes.segment(input)) {
+    if (direction === 1 && index > cursor) return index;
+    if (direction === -1 && index >= cursor) return previous;
+    previous = index;
   }
-  if (leftLen + rightLen + 2 > cols) {
-    rightParts = [modelName, effortTag, quotaTag].filter(Boolean);
-    rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-    rightLen = stripAnsi(rightStatus).length;
-  }
-  if (leftLen + rightLen + 2 > cols) {
-    rightParts = [modelName, effortTag].filter(Boolean);
-    rightStatus = rightParts.join(` ${colors.dim}·${colors.reset} `);
-    rightLen = stripAnsi(rightStatus).length;
-  }
-  if (leftLen + rightLen + 2 > cols) {
-    leftStatus = `${colors.dim}esc interrupt${colors.reset}`;
-    leftLen = stripAnsi(leftStatus).length;
-  }
-  if (leftLen + rightLen + 2 > cols) {
-    rightParts = [modelName];
-    rightStatus = rightParts.join('');
-    rightLen = stripAnsi(rightStatus).length;
-  }
-  if (leftLen + rightLen + 2 > cols) {
-    const maxModelLen = Math.max(3, cols - leftLen - 3);
-    rightStatus = modelName.length > maxModelLen ? modelName.slice(0, maxModelLen - 1) + '…' : modelName;
-    rightLen = stripAnsi(rightStatus).length;
-  }
-
-  const padStatus = Math.max(1, cols - leftLen - rightLen);
-  let line3 = `${leftStatus}${' '.repeat(padStatus)}${rightStatus}`;
-  if (stringWidth(line3) > cols) {
-    line3 = truncate(line3, cols);
-  }
-
-  return [line0, line1, line2, line3];
+  return direction === 1 ? input.length : previous;
 }
 
 export function formatSteeringPromptBar(options: WorkingBarRenderOptions = {}): string[] {
@@ -608,8 +566,8 @@ export class BeurreWorkingBar {
   }
 
   setInputBuffer(val: string): void {
-    this.inputBuffer = val;
-    this.cursor = val.length;
+    this.inputBuffer = singleLine(val);
+    this.cursor = this.inputBuffer.length;
     if (this.isTTY && this.barDrawn) {
       this.updateInputLine();
     }
@@ -620,26 +578,7 @@ export class BeurreWorkingBar {
   }
 
   getCursorCol(cols = process.stdout.columns || 80): number {
-    const effectiveCols = Math.max(10, cols);
-    if (!this.inputBuffer || this.inputBuffer.length === 0) {
-      return 3;
-    }
-    const maxTextCols = Math.max(5, effectiveCols - 3);
-    const bufLen = this.inputBuffer.length;
-    const cur = Math.max(0, Math.min(this.cursor, bufLen));
-    if (bufLen <= maxTextCols) {
-      return Math.min(effectiveCols, 3 + cur);
-    }
-    if (cur < maxTextCols - 1) {
-      return Math.min(effectiveCols, 3 + cur);
-    }
-    if (cur > bufLen - (maxTextCols - 1)) {
-      const startIdx = bufLen - (maxTextCols - 1);
-      return Math.min(effectiveCols, 3 + 1 + (cur - startIdx));
-    }
-    const windowSize = maxTextCols - 2;
-    const startIdx = cur - Math.floor(windowSize / 2);
-    return Math.min(effectiveCols, 3 + 1 + (cur - startIdx));
+    return steeringViewport(this.inputBuffer, this.cursor, Math.max(20, cols)).cursorCol;
   }
 
   getEffort(): string {
@@ -663,7 +602,7 @@ export class BeurreWorkingBar {
       if (keyStr.includes('\x1b[201~')) {
         const parts = keyStr.split('\x1b[201~');
         this.pasteBuffer += parts[0];
-        const cleanPaste = this.pasteBuffer.replace(/[\r\n]+/g, ' ');
+        const cleanPaste = singleLine(this.pasteBuffer);
         this.inputBuffer = this.inputBuffer.slice(0, this.cursor) + cleanPaste + this.inputBuffer.slice(this.cursor);
         this.cursor += cleanPaste.length;
         this.inPaste = false;
@@ -681,7 +620,7 @@ export class BeurreWorkingBar {
       const rest = parts.slice(1).join('\x1b[200~');
       if (rest.includes('\x1b[201~')) {
         const pasteParts = rest.split('\x1b[201~');
-        const cleanPaste = pasteParts[0].replace(/[\r\n]+/g, ' ');
+        const cleanPaste = singleLine(pasteParts[0]);
         this.inputBuffer = this.inputBuffer.slice(0, this.cursor) + cleanPaste + this.inputBuffer.slice(this.cursor);
         this.cursor += cleanPaste.length;
         this.updateInputLine();
@@ -784,8 +723,9 @@ export class BeurreWorkingBar {
     // Backspace (\x7f or \x08)
     if (keyStr === '\x7f' || keyStr === '\x08') {
       if (this.cursor > 0) {
-        this.inputBuffer = this.inputBuffer.slice(0, this.cursor - 1) + this.inputBuffer.slice(this.cursor);
-        this.cursor--;
+        const previous = adjacentGrapheme(this.inputBuffer, this.cursor, -1);
+        this.inputBuffer = this.inputBuffer.slice(0, previous) + this.inputBuffer.slice(this.cursor);
+        this.cursor = previous;
         this.updateInputLine();
       }
       return;
@@ -794,7 +734,7 @@ export class BeurreWorkingBar {
     // Delete (\x1b[3~)
     if (keyStr === '\x1b[3~') {
       if (this.cursor < this.inputBuffer.length) {
-        this.inputBuffer = this.inputBuffer.slice(0, this.cursor) + this.inputBuffer.slice(this.cursor + 1);
+        this.inputBuffer = this.inputBuffer.slice(0, this.cursor) + this.inputBuffer.slice(adjacentGrapheme(this.inputBuffer, this.cursor, 1));
         this.updateInputLine();
       }
       return;
@@ -803,7 +743,7 @@ export class BeurreWorkingBar {
     // Left Arrow (\x1b[D or \x1b[OD)
     if (keyStr === '\x1b[D' || keyStr === '\x1b[OD') {
       if (this.cursor > 0) {
-        this.cursor--;
+        this.cursor = adjacentGrapheme(this.inputBuffer, this.cursor, -1);
         this.updateCursorPos();
       }
       return;
@@ -812,7 +752,7 @@ export class BeurreWorkingBar {
     // Right Arrow (\x1b[C or \x1b[OC)
     if (keyStr === '\x1b[C' || keyStr === '\x1b[OC') {
       if (this.cursor < this.inputBuffer.length) {
-        this.cursor++;
+        this.cursor = adjacentGrapheme(this.inputBuffer, this.cursor, 1);
         this.updateCursorPos();
       }
       return;
@@ -860,7 +800,7 @@ export class BeurreWorkingBar {
 
     // Printable text or bracketed/raw paste
     if (!keyStr.startsWith('\x1b') && !keyStr.startsWith('\x00') && keyStr.charCodeAt(0) >= 32) {
-      const cleanStr = keyStr.replace(/[\r\n]+/g, ' ');
+      const cleanStr = singleLine(keyStr);
       this.inputBuffer = this.inputBuffer.slice(0, this.cursor) + cleanStr + this.inputBuffer.slice(this.cursor);
       this.cursor += cleanStr.length;
       this.updateInputLine();
@@ -1045,7 +985,7 @@ export class BeurreWorkingBar {
   setLiveDetail(detail: string): void {
     if (this.currentPhase === 'tool') {
       const lines = detail.trim().split('\n').filter(Boolean);
-      const cleaned = (lines.pop() || '').slice(0, 35);
+      const cleaned = truncate(singleLine(lines.pop() || ''), 35);
       if (cleaned) {
         this.liveDetail = cleaned;
         this.phaseDetail = `${this.baseToolDetail} [${cleaned}]`;
@@ -1248,7 +1188,7 @@ export class BeurreWorkingBar {
 
   private updateCursorPos(): void {
     if (!this.barDrawn || !this.isTTY) return;
-    process.stdout.write(`\r\x1b[${this.getCursorCol()}G`);
+    this.updateInputLine();
   }
 
   private clearBar(): void {

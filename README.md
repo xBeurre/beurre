@@ -8,7 +8,7 @@
     <a href="https://github.com/INDAR-Beurre/beurre/actions/workflows/ci.yml"><img src="https://github.com/INDAR-Beurre/beurre/actions/workflows/ci.yml/badge.svg" alt="CI Status" /></a>
     <a href="https://bun.sh"><img src="https://img.shields.io/badge/Bun-%3E%3D1.0.0-fbf0df?style=flat-square&logo=bun&logoColor=black" alt="Bun" /></a>
     <a href="https://www.typescriptlang.org"><img src="https://img.shields.io/badge/TypeScript-5.0+-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" /></a>
-    <img src="https://img.shields.io/badge/Tests-878%20Passing-74DE80?style=flat-square" alt="Tests" />
+    <img src="https://img.shields.io/badge/Tests-970%20Passing-74DE80?style=flat-square" alt="Tests" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-FACC15?style=flat-square" alt="License" /></a>
     <a href="https://relay-gw.pages.dev"><img src="https://img.shields.io/badge/Gateway-Relay-F59E0B?style=flat-square" alt="Gateway" /></a>
   </p>
@@ -45,12 +45,9 @@ Running natively on Bun with sub-15ms cold start times, Beurre bridges state-of-
 
 The runtime uses the lightweight OMP agent core (`@oh-my-pi/pi-agent-core`) for the turn loop, native streaming events, tool dispatch, and steering. It does **not** embed the full `omp` coding-agent/TUI application: Relay is the provider boundary, and Beurre keeps only its small local tool surface and terminal UI.
 
-```text
-🧈 ╭────────────────────────────────────────────────────────────────────────────╮
-   │  B E U R R E  v1.0.0 — L'Agent Fondant & Autonome                           │
-   │  Model Aggregator • Relay Gateway • Auto-Looping • Turbo Boost              │
-   ╰────────────────────────────────────────────────────────────────────────────╯
-```
+The compact startup header shows the model, reasoning effort, working directory,
+and Git branch. Conversation turns have distinct speaker labels, tools show concise
+result previews, and Markdown is rendered locally without the full OMP TUI dependency.
 
 ---
 
@@ -71,7 +68,28 @@ esc to cancel • enter to steer • shift+tab effort          admin · GLM 5.3 
 - **Dynamic Reasoning Snippet**: A live sliding thought drawer keeps you informed of the model's hypothesis in real time.
 - **Velocity Telemetry**: Displays token generation speed (`tok/s`), token estimates, and elapsed execution timers.
 - **Surgical Diffs**: Inspect unified color diffs inline for every `edit` and `write` tool operation.
-- **ANSI Boundary Clamping**: 100% immune to window resize glitches and terminal line corruption.
+- **Responsive Terminal Layout**: Width-aware wrapping, viewport-bounded input and command suggestions, and atomic prompt repainting keep the active selection and cursor visible on narrow terminals.
+- **Readable Markdown**: Headings, emphasis, inline code, lists, quotes, visible link destinations, and framed code blocks work in both streaming and completed output. Long lines wrap; `NO_COLOR` disables styling.
+
+### Slash-command autocomplete
+
+Type **`/`** to open suggestions above the prompt. Common commands appear first;
+continue typing to search by command name, a typo, or a word from its description
+(for example, `/modles` finds `/models`, and `/clipboard` finds `/copy`).
+
+- **↑ / ↓** select a suggestion; **PageUp / PageDown** move a visible page.
+- **Tab** fills the selected command without executing it.
+- **Enter** accepts a highlighted partial command; press Enter again to run it.
+  An exactly typed command or a command with arguments runs as written.
+- **Esc** closes suggestions without deleting the draft. **Tab** reopens them.
+- **Space** is literal: it never silently replaces a command or its arguments.
+- After the command, the picker becomes a **usage hint**. `@` file completion
+  still works inside arguments and multiline prompts.
+- **Shift+Tab** continues to cycle reasoning effort, even with suggestions open.
+
+The picker adapts its descriptions, categories, usage, and scrolling indicators to
+the terminal size. Bracketed paste remains literal until you explicitly submit it;
+buffered key decoding also handles split escape sequences and UTF-8 characters.
 
 ---
 
@@ -150,7 +168,12 @@ beurre --models
 | <kbd>Ctrl</kbd> + <kbd>R</kbd> | Prompt Input | **Reverse-i-Search**: Search and cycle through command history |
 | <kbd>Ctrl</kbd> + <kbd>L</kbd> | Prompt Input | **Clear Screen**: Cleanly repaint terminal banner and prompt |
 | <kbd>@</kbd> | Prompt Input | **File Mention**: Open fuzzy file autocomplete popover |
-| <kbd>Tab</kbd> | Autocomplete | Complete command or drill down into directory path |
+| <kbd>/</kbd> | Prompt Input | **Commands**: Open ranked, searchable slash-command suggestions |
+| <kbd>↑</kbd> / <kbd>↓</kbd> | Autocomplete | Select a suggestion; otherwise navigate prompt history |
+| <kbd>PageUp</kbd> / <kbd>PageDown</kbd> | Autocomplete | Move by one visible page |
+| <kbd>Tab</kbd> | Autocomplete | Accept without running, reopen dismissed suggestions, or complete a file path |
+| <kbd>Enter</kbd> | Prompt Input | Accept a partial command; send an exact command or a command with arguments |
+| <kbd>Esc</kbd> | Prompt Input | Dismiss suggestions without losing the draft |
 | <kbd>Shift</kbd> + <kbd>Enter</kbd> | Prompt Input | Insert newline for multi-line prompts |
 
 ---

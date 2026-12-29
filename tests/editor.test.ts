@@ -159,7 +159,7 @@ describe('BeurreEditor Engine', () => {
     // the buffer with the bare command, so `/outline src/features.ts` was
     // dispatched as `/outline` and the argument vanished.
     const state = createInitialEditorState('/outline src/features.ts', 25);
-    expect(state.autocompleteMatches.length).toBe(1);
+    expect(state.autocompleteMatches.length).toBe(0);
     const res = handleKeyStroke(state, '\r');
     expect(res.action).toBe('submit');
     expect(res.submittedValue).toBe('/outline src/features.ts');
@@ -179,14 +179,15 @@ describe('BeurreEditor Engine', () => {
     expect(res.submittedValue).toBe('/outline');
   });
 
-  it('should submit what was typed when several commands match', () => {
-    // `/t` matches /test, /think, /thinking, /todo. Guessing one of them and
-    // running it instead is worse than submitting the literal text.
+  it('should accept the highlighted partial command without running it', () => {
+    // Ambiguous prefixes use the visibly highlighted choice, just like Tab.
+    // A second Enter submits the completed command.
     const state = createInitialEditorState('/t', 2);
     expect(state.autocompleteMatches.length).toBeGreaterThan(1);
     const res = handleKeyStroke(state, '\r');
-    expect(res.action).toBe('submit');
-    expect(res.submittedValue).toBe('/t');
+    expect(res.action).toBe('none');
+    expect(res.state.buffer.trim()).toBe(state.autocompleteMatches[0].command);
+    expect(handleKeyStroke(res.state, '\r').action).toBe('submit');
   });
 
   it('should accept ghost suggestion on Right Arrow at end of command', () => {
@@ -207,7 +208,7 @@ describe('BeurreEditor Engine', () => {
     expect(xtermBacktab.action).toBe('effort_cycle');
   });
 
-  it('should navigate autocomplete items with Up/Down arrows and complete with Space or Tab', () => {
+  it('should navigate autocomplete items with Up/Down arrows and complete with Tab', () => {
     let state = createInitialEditorState('/m', 0);
     expect(state.autocompleteMatches.length).toBeGreaterThan(1);
     expect(state.selectedAutocompleteIdx).toBe(0);
@@ -218,9 +219,9 @@ describe('BeurreEditor Engine', () => {
 
     const secondMatch = state.autocompleteMatches[1];
 
-    // Space key auto-completes the selected match
-    const spaceRes = handleKeyStroke(downRes.state, ' ');
-    expect(spaceRes.state.buffer).toBe(secondMatch.command + ' ');
+    const completed = handleKeyStroke(downRes.state, '\t');
+    expect(completed.state.buffer.trim()).toBe(secondMatch.command);
+    expect(completed.action).toBe('none');
   });
 
   it('should discover directories and files in getFileMatches', () => {

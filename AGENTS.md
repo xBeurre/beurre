@@ -61,6 +61,8 @@ The codebase is organized under `src/`:
 | [`src/index.ts`](file:///home/alex/Projects/beurre/src/index.ts) | CLI entrypoint. Parses flags (`--model`, `-m`, `--effort`, `-e`, `--prompt`, `-p`, `--loop`, `--models`, `--providers`, `--subagents`, `--whoami`, `--quota`), starts interactive REPL or runs headless tasks. |
 | [`src/repl.ts`](file:///home/alex/Projects/beurre/src/repl.ts) | Interactive REPL session loop. Manages `editor.readPrompt`, slash command dispatcher (`/models`, `/subagents`, `/loop`, `/think`, `/compact`, `/sessions`, `/resume`, `/whoami`, `/quota`, `/login`, `/logout`, `/diff`, `/copy`, `/export`, etc.), turn execution, and orchestrates `BeurreWorkingBar`. |
 | [`src/editor.ts`](file:///home/alex/Projects/beurre/src/editor.ts) | Terminal editor engine (`BeurreEditor`). Implements Claude Code / OMP prompt bar, 2D cursor coordinate math (`getBuffer2DCoords`), word navigation (`Alt+Left`/`Alt+Right`, `Ctrl+W`), predictive command autocompletion with scrollable floating popover, bracketed paste mode, and Shift+Tab effort cycling. |
+| `src/command-picker.ts` | Pure viewport-bounded suggestion renderer: selected row, descriptions, categories, usage, scroll counts, and keyboard hints for slash and file completion. |
+| `src/terminal-input.ts` | Buffered UTF-8/escape-sequence decoder for the prompt editor. Separates keys from bracketed/raw multiline paste, handles coalesced input, and ignores NUL. |
 | [`src/theme.ts`](file:///home/alex/Projects/beurre/src/theme.ts) | Butter aesthetic UI primitives: `colors`, `b` styled helpers, `statusBar`, `formatWorkingPromptBar`, `BeurreWorkingBar` (bottom-anchored execution prompt bar), `ButterSpinner`, `formatClaudeToolCall`, `formatClaudeToolResult`, `formatUserMessageCard`, `formatAgentHeader`, `renderErrorCard`, `renderToast`. |
 | [`src/agent.ts`](file:///home/alex/Projects/beurre/src/agent.ts) | `BeurreAgent` compatibility facade over the lightweight `@oh-my-pi/pi-agent-core` loop. Keeps Beurre's callbacks, hooks, session projection, steering, direct filesystem action, text tool-call recovery, and change-tracking protocol. |
 | [`src/relay.ts`](file:///home/alex/Projects/beurre/src/relay.ts) | `RelayClient`. Model/provider discovery and web search over the Cloudflare Relay Gateway, credential extraction from `cookies.txt` or `models.yml`, model failover, and tool call extraction from proxies. Chat and image transport go through `src/pi-transport.ts`. |
@@ -105,15 +107,17 @@ The custom terminal editor (`src/editor.ts`) provides high-fidelity Claude Code 
 | Keybinding | Scope | Functionality |
 |---|---|---|
 | `Enter` | Active Working Turn | Steers running agent with typed message, immediately interrupting current generation or injecting into turn loop. |
-| `Enter` | Autocomplete open | Accepts selected slash command. |
+| `Enter` | Autocomplete open | Accepts a selected partial command without running it. Exact commands and commands with arguments submit verbatim. |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Editor | Inserts a newline, dynamically transitioning editor to multi-line box mode. |
 | `Shift+Tab` | Editor / Working Turn | Cycles reasoning effort levels in real-time (`low` → `medium` → `high` → `xhigh` → `max`). |
-| `Tab` | Command input | Autocompletes top matching predictive slash command. |
+| `Tab` | Command input | Accepts the highlighted command without running it; reopens suggestions after Esc. |
+| `PageUp` / `PageDown` | Autocomplete open | Moves by one visible page of suggestions. |
+| `Space` | Command input | Inserts a literal space; never implicitly completes a command. |
 | `↑` / `↓` Arrows | Editor / History | Navigates command history (or lines in multi-line mode; scrolls autocomplete list if open). |
 | `←` / `→` Arrows | Editor | Character-by-character navigation. (Right Arrow accepts ghost command autocomplete hint at line end). |
 | `Alt+←` / `Alt+→` | Editor | Word-by-word cursor jump (`findWordBoundaryLeft`, `findWordBoundaryRight`). |
 | `Ctrl+W` | Editor | Deletes preceding word. |
-| `Esc` | Editor / Working Turn | Cancels active input or interrupts running turn execution (`AbortController.abort()`). |
+| `Esc` | Editor / Working Turn | Dismisses suggestions without clearing the draft; interrupts a running turn (`AbortController.abort()`). |
 | `Ctrl+C` | Global | Gracefully interrupts turn or terminates REPL / loop after state persistence. |
 | Bracketed Paste | Editor | Handles multi-line clipboard pastes cleanly without premature submission. |
 
@@ -192,6 +196,30 @@ All tests must pass with **100% green status** (0 failures).
 ## 📝 8. Changelog & Code Modifications
 
 > **AI AGENT INSTRUCTION:** Append all future changes to this section in reverse chronological order.
+
+### [2026-10-09] — Polished Terminal Frontend and Ranked Slash Autocomplete
+- **Author/Agent:** OmniRush.ai
+- **Outcome:** A compact, readable conversation UI with searchable slash suggestions above the prompt. Relay, the embedded OMP core, credentials, and dependencies are unchanged.
+- **Files Modified:**
+  - `src/editor.ts`, `src/predictive.ts`, new `src/command-picker.ts`: everyday-first command suggestions ranked by exact/prefix/substring/fuzzy/description matches, selection and scrolling indicators, responsive descriptions/categories, argument usage hints, and retained file-mention completion. Input and picker frames are bounded by terminal width/height and repaint atomically.
+  - New `src/terminal-input.ts`: buffers UTF-8, CSI/SS3 sequences, and paste delimiters; `/exit` plus Enter in one TTY chunk submits correctly, while bracketed and raw multiline paste remain literal. NUL is ignored.
+  - `src/theme.ts`: responsive compact header, clearer speaker/tool/result/error presentation, complete working-footer hint tiers, display-width-aware wrapping, terminal-control sanitization, and grapheme-aware steering movement. Successful tool previews retain their final result; errors retain all lines.
+  - `src/markdown.ts`: dependency-free headings, emphasis, inline code, lists, quotes, visible link destinations, and backtick/tilde code fences shared by block and streaming rendering. Long lines and Unicode content wrap without dropping source text. Single-pass syntax highlighting no longer corrupts its own ANSI sequences.
+  - `src/features.ts`, `src/features2.ts`, `README.md`, `AGENTS.md`: onboarding, `/keys`, and documented keyboard behavior now match the composer.
+  - Updated editor/predictive/theme/Markdown tests; new `tests/autocomplete-behavior.test.ts`, `tests/autocomplete-input.test.ts`, `tests/autocomplete-layout.test.ts`, and `tests/presentation-color.test.ts`.
+- **Keyboard Contract:**
+  - `/` opens suggestions; arrows select; PageUp/PageDown move one visible page.
+  - Tab accepts without executing. Enter accepts a partial command without executing; exact commands and argument-bearing input submit verbatim. Space is literal.
+  - Esc dismisses without deleting the draft; Tab reopens. Shift+Tab still cycles reasoning effort.
+- **Verification:**
+  - `bun test` on `aipc`: **970 passing, 0 failing**, 28 files (82 more tests than the preceding frontend).
+  - Forced-color presentation/autocomplete run: **124 passing, 0 failing** across six files; NO_COLOR behavior also covered.
+  - `bun build src/index.ts --target bun --outdir /tmp/beurre-frontend-build-20261009`: passed; 589 modules, 16.71 MB.
+  - `git diff --check`: passed.
+  - Real `beurre` tmux sessions at 20x8, 40x12, 80x24, and 120x30 verified search, second-item acceptance, Esc/Tab behavior, argument preservation, literal multiline paste, and coalesced `/exit`+Enter. Resize checked 80→40→120→80 columns.
+  - Live Relay headless `pong` passed. A live interactive Markdown response rendered a heading, bold bullet, and TypeScript fence, then returned to the prompt. The first interactive attempt timed out at 90 seconds; the later independent headless and interactive checks succeeded. No provider fix is claimed.
+  - `bunx --no-install tsc --noEmit` remains blocked by the existing missing `bun-types` and removed `downlevelIteration` option; not counted as a pass.
+- **Input Boundary:** Unbracketed trailing CR uses a 30 ms settling window to distinguish Enter from a multiline burst. Arbitrarily delayed unbracketed paste cannot be distinguished perfectly from typing; bracketed paste uses explicit delimiters.
 
 ### [2026-10-06] — Flagship Turbo Boost, Autonomous Verification Loop, Ctrl+R Reverse-i-Search, @ File Mentions & Smart Tool Truncation
 - **Author/Agent:** Antigravity / Beurre Engineering & Improvement Worker (872 tests passing across 22 test files, 0 failures)

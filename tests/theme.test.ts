@@ -13,6 +13,10 @@ import {
   banner,
   logoMark,
   LOGO_GUTTER,
+  formatUserMessageCard,
+  formatAgentHeader,
+  sanitizeTerminalText,
+  wrapTerminalText,
 } from '../src/theme.ts';
 import { BeurreAgent } from '../src/agent.ts';
 import { stripAnsi, stringWidth } from '../src/layout.ts';
@@ -47,13 +51,18 @@ describe('Butter Theme & Status Rendering', () => {
     expect(subCall).toContain('Architect');
   });
 
-  it('should format tool results with line indicators', () => {
+  it('shows short tool output in full and counts omitted middle lines in longer previews', () => {
     const singleLine = formatToolResult('Success', false);
     expect(singleLine).toContain('Success');
 
     const multiLine = formatToolResult('line 1\nline 2\nline 3', false);
     expect(multiLine).toContain('line 1');
-    expect(multiLine).toContain('+2 more lines');
+    expect(multiLine).toContain('line 2');
+    expect(multiLine).toContain('line 3');
+    expect(multiLine).not.toContain('more lines');
+    const preview = formatToolResult('first\nsecond\nthird\nfourth\nfinal result');
+    expect(preview).toContain('+2 more lines');
+    expect(preview).toContain('final result');
   });
 
   it('should format pinned working prompt bar with 4 distinct lines and metadata', () => {
@@ -501,4 +510,139 @@ describe('the Beurre mark', () => {
     }
     process.stdout.columns = prev;
   });
+});
+
+describe('compact presentation and content preservation', () => {
+  const widths = [20, 40, 80, 120];
+  const atWidth = (cols: number, run: () => void): void => {
+    const previous = process.stdout.columns;
+    process.stdout.columns = cols;
+    try { run(); } finally { process.stdout.columns = previous; }
+  };
+  const fits = (text: string, cols: number) => {
+    for (const line of text.split('\n')) expect(stringWidth(line)).toBeLessThanOrEqual(cols);
+  };
+
+  for (const cols of widths) {
+    it(`keeps the banner's model, effort, cwd and a complete hint at ${cols} columns`, () => atWidth(cols, () => {
+      const text = stripAnsi(banner('1.0.0', 'glm-5-3-flash', '/tmp/deep/project/beurre', 'xhigh'));
+      expect(text.split('\n')).toHaveLength(3);
+      expect(text).toContain('GLM 5.3 Flash');
+      expect(text).toContain('xhigh');
+      expect(text.split('\n').filter((line) => line.includes('beurre')).length).toBe(2);
+      expect(text).toContain('/help');
+      fits(text, cols);
+    }));
+
+    it(`wraps user messages, errors and long tool arguments without losing text at ${cols} columns`, () => atWidth(cols, () => {
+      const content = '检查界面é🧈 '.repeat(9) + 'CRITICAL_END';
+      const user = stripAnsi(formatUserMessageCard(content));
+      expect(user.trim().split('\n')[0]).toBe('❯ YOU');
+      expect(user.split('\n').slice(2, -1).map((line) => line.slice(2)).join('')).toBe(content);
+      fits(user, cols);
+      const error = stripAnsi(renderErrorCard('Build failed', content));
+      expect(error.split('\n').filter((line) => line.startsWith('│ ')).map((line) => line.slice(2)).join('')).toBe(content);
+      fits(error, cols);
+      const tool = stripAnsi(formatToolCall('bash', { command: content }, 1200));
+      expect(tool).toContain('[1.2s]');
+      expect(tool.split('\n').filter((line) => line.startsWith('  │ ')).map((line) => line.slice(4)).join('')).toBe(content);
+      fits(tool, cols);
+      fits(formatAgentHeader('claude-opus-5-5', 'high'), cols);
+      fits(renderToast(content), cols);
+    }));
+
+    it(`retains the final tool result and all error details at ${cols} columns`, () => atWidth(cols, () => {
+      const lines = Array.from({ length: 8 }, (_, i) => `result ${i}: 检查 ${'abc'.repeat(16)}`);
+      const success = stripAnsi(formatToolResult(lines.join('\n'), false, 1234));
+      const preview = success.split('\n').filter((line) => line.startsWith('  │ ')).map((line) => line.slice(4)).join('');
+      expect(preview).toContain(lines[0]);
+      expect(preview).toContain(lines[1]);
+      expect(preview).toContain('(+5 more lines)');
+      expect(preview).toContain(lines[7]);
+      fits(success, cols);
+      const failure = stripAnsi(formatToolResult(lines.join('\n'), true, 1234));
+      const body = failure.split('\n').filter((line) => line.startsWith('  │ ')).map((line) => line.slice(4)).join('');
+      expect(body).toBe(lines.join(''));
+      expect(failure).toContain('Error');
+      fits(failure, cols);
+    }));
+
+    it(`selects whole working-footer hints while retaining effort at ${cols} columns`, () => {
+      const lines = formatSteeringPromptBar({ cols, model: 'glm-5-3-flash', effort: 'xhigh', user: '开发者', quotaText: '49M / 50M' });
+      const footer = stripAnsi(lines[4]);
+      const hint = footer.split(/ {2,}/)[0];
+      expect([
+        'esc to cancel • enter to steer • shift+tab effort',
+        'esc cancel · enter steer · ⇧tab effort',
+        'esc cancel · enter steer',
+        'esc cancel · ↵ steer',
+        'esc cancel',
+      ]).toContain(hint);
+      expect(footer).toContain('xhigh');
+      fits(lines.join('\n'), cols);
+    });
+
+    it(`uses the same display-cell viewport for steering text and cursor at ${cols} columns`, () => {
+      const bar = new BeurreWorkingBar();
+      bar.setInputBuffer('你好é🧈 '.repeat(25));
+      const lines = formatSteeringPromptBar({ cols, inputBuffer: bar.getInputBuffer(), cursor: bar.getCursor() });
+      expect(bar.getCursorCol(cols)).toBe(stringWidth(lines[2]) + 1);
+      fits(lines.join('\n'), cols);
+      bar.handleInput('\x01');
+      expect(bar.getCursorCol(cols)).toBe(3);
+      bar.stop();
+    });
+  }
+
+  it('wraps styled content losslessly and removes terminal controls from untrusted text', () => {
+    const content = '  你好é🧈'.repeat(9) + 'END  ';
+    for (const width of widths) {
+      const rows = wrapTerminalText(`${colors.bold}${colors.butterGold}${content}${colors.reset}`, width, false);
+      expect(rows.map(stripAnsi).join('')).toBe(content);
+      fits(rows.join('\n'), width);
+    }
+    const hostile = 'safe\x1b[2J\x1b]52;c;injected\x07text\x1b]8;;https://evil.test\x1b\\link\x1b]8;;\x1b\\\x07\u202eend';
+    expect(sanitizeTerminalText(hostile)).toBe('safetextlinkend');
+    expect(stripAnsi(formatToolCall('bash', { command: hostile }))).toContain('safetextlinkend');
+    expect(stripAnsi(renderErrorCard('Failure', hostile))).toContain('safetextlinkend');
+    const joinedEmoji = 'a ' + 'x'.repeat(16) + '👩‍👩‍👧‍👦';
+    const rows = wrapTerminalText(joinedEmoji, 20);
+    expect(rows.join('')).toBe(joinedEmoji);
+    fits(rows.join('\n'), 20);
+  });
+
+  it('renders unknown tool names as data even when they match object prototype names', () => {
+    for (const name of ['toString', '__proto__', 'constructor']) {
+      const call = stripAnsi(formatToolCall(name, { path: 'src/test.ts' }));
+      expect(call).toContain(name);
+      expect(call).toContain('src/test.ts');
+    }
+  });
+
+  it('keeps steering cursor movement and deletion on whole graphemes', () => {
+    let message = '';
+    const bar = new BeurreWorkingBar({ onSteer: (value) => { message = value; } });
+    bar.setInputBuffer('你é🧈好');
+    expect(bar.getCursorCol(40)).toBe(10);
+    bar.handleInput('\x1b[D');
+    expect(bar.getCursorCol(40)).toBe(8);
+    bar.handleInput('\x7f');
+    expect(bar.getInputBuffer()).toBe('你é好');
+    expect(bar.getCursorCol(40)).toBe(6);
+    bar.handleInput('\x1b[D');
+    bar.handleInput('\x1b[3~');
+    expect(bar.getInputBuffer()).toBe('你好');
+    bar.handleInput('\r');
+    expect(message).toBe('你好');
+    bar.stop();
+  });
+
+  it('retains a long error title in the body rather than losing its actionable suffix', () => atWidth(20, () => {
+    const title = 'Unable to write /project/检查/config.production.json';
+    const error = stripAnsi(renderErrorCard(title, 'Check permissions.'));
+    const body = error.split('\n').filter((line) => line.startsWith('│ ')).map((line) => line.slice(2)).join('');
+    expect(body).toContain(title);
+    expect(body).toContain('Check permissions.');
+    fits(error, 20);
+  }));
 });

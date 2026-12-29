@@ -463,16 +463,18 @@ export interface Keybinding {
 /** Editor keys, read from the same source the editor itself documents. */
 export function keybindings(): Keybinding[] {
   return [
-    { keys: 'Enter', action: 'Send the prompt' },
+    { keys: '/', action: 'Search slash commands' },
+    { keys: 'Enter', action: 'Accept suggestion or send exact input' },
     { keys: 'Shift+Enter', action: 'Insert a newline' },
-    { keys: 'Up / Down', action: 'Walk prompt history' },
+    { keys: 'Up / Down', action: 'Select suggestion or walk history' },
+    { keys: 'PageUp / PageDown', action: 'Page through suggestions' },
     { keys: 'Left / Right', action: 'Move the cursor' },
     { keys: 'Ctrl+A / Ctrl+E', action: 'Start / end of line' },
     { keys: 'Ctrl+U / Ctrl+K', action: 'Clear before / after the cursor' },
     { keys: 'Ctrl+W', action: 'Delete the previous word' },
-    { keys: 'Tab', action: 'Complete a command or path' },
+    { keys: 'Tab', action: 'Accept or reopen suggestions' },
     { keys: 'Shift+Tab', action: 'Cycle reasoning effort' },
-    { keys: 'Esc', action: 'Cancel the running turn' },
+    { keys: 'Esc', action: 'Close suggestions; cancel when working' },
   ];
 }
 

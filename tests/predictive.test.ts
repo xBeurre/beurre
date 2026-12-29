@@ -29,6 +29,28 @@ describe('Predictive Slash Command Engine', () => {
   it('should match all commands on single /', () => {
     const matches = getPredictiveMatches('/');
     expect(matches.length).toBe(SLASH_COMMANDS.length);
+    expect(matches.slice(0, 4).map((match) => match.command)).toEqual(['/help', '/models', '/effort', '/new']);
+  });
+
+  it('ranks exact, prefix, substring, fuzzy, then description matches', () => {
+    const models = getPredictiveMatches('/model').map((match) => match.command);
+    expect(models[0]).toBe('/model');
+    expect(models[1]).toBe('/models');
+    expect(models.indexOf('/models')).toBeLessThan(models.indexOf('/providers'));
+    const script = getPredictiveMatches('/script').map((match) => match.command);
+    expect(script[0]).toBe('/transcript');
+    expect(script).toContain('/transcripts');
+    expect(getPredictiveMatches('/modles')[0].command).toBe('/models');
+    expect(getPredictiveMatches('/mdl').some((match) => match.command === '/model')).toBe(true);
+    expect(getPredictiveMatches('/clipboard')[0].command).toBe('/copy');
+    expect(getPredictiveMatches('/cloud').some((match) => match.command === '/sessions')).toBe(true);
+  });
+
+  it('searches case-insensitively and rejects arguments, multiline drafts, and unrelated input', () => {
+    expect(getPredictiveMatches('/MODELS')[0].command).toBe('/models');
+    for (const input of ['', 'hello', '/model ', '/grep foo bar', '/models\n', '/m\nnext', '/zzzzzzzz']) {
+      expect(getPredictiveMatches(input)).toEqual([]);
+    }
   });
 
   it('should format predictive hints within the given width', () => {
@@ -41,7 +63,7 @@ describe('Predictive Slash Command Engine', () => {
         expect(stringWidth(line)).toBeLessThanOrEqual(width);
       }
       expect(formatted).toContain('/menu');
-      expect(formatted).toMatch(/\/menu\s+OMP-style interactive comman/);
+      expect(formatted).toMatch(/\/menu\s+OMP-style interactive/);
     }
   });
 });

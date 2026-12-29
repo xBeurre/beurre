@@ -599,7 +599,7 @@ export function renderWelcome(width: number): string[] {
   // still a complete first-run guide.
   const steps: [string, string][] = [
     ['Type what you want', 'in plain language'],
-    ['Type / for commands', '/help explains any of them'],
+    ['Type / for commands', 'arrows select, Tab accepts'],
     ['/init', 'surveys this repo'],
     ['/doctor', 'checks your setup'],
   ];
@@ -612,7 +612,7 @@ export function renderWelcome(width: number): string[] {
     `${colors.butterGold}  Getting started${colors.reset}`,
     ...kept.map(([verb, note], i) => `  ${colors.dim}${i + 1}${colors.reset}  ${verb}  ${colors.dim}${note}${colors.reset}`),
     '',
-    `${colors.dim}  ${width < 60 ? 'Esc cancels · Tab completes' : 'Escape cancels · Shift+Enter adds a newline · Tab completes'}${colors.reset}`,
+    `${colors.dim}  ${width < 60 ? 'Esc closes · Tab accepts' : 'Esc closes suggestions · Shift+Enter adds a newline'}${colors.reset}`,
   ];
   return box({ title: 'Welcome', lines: lines.map((l) => truncate(l, width - 4)), width });
 }

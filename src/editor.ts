@@ -2,11 +2,13 @@ import readline from 'node:readline';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
-import { colors, b, getGitStatus, banner } from './theme.ts';
-import { SLASH_COMMANDS, getPredictiveMatches, type SlashCommandInfo } from './predictive.ts';
+import { colors, banner } from './theme.ts';
+import { SLASH_COMMANDS, getPredictiveMatches, isCommandQuery, type SlashCommandInfo } from './predictive.ts';
 import { getModelDisplayName } from './relay.ts';
-import { columns, fit, padTo, stringWidth, truncate } from './layout.ts';
+import { columns, fit, listWindow, stringWidth, truncate } from './layout.ts';
 import { BEURRE_VERSION } from './config.ts';
+import { formatSuggestionPicker } from './command-picker.ts';
+import { TerminalInputDecoder, type TerminalInputEvent } from './terminal-input.ts';
 
 export interface EditorPromptOptions {
   promptText?: string;
@@ -23,6 +25,7 @@ export interface EditorPromptOptions {
   onAbort?: () => void;
   signal?: AbortSignal;
   cols?: number;
+  rows?: number;
 }
 
 export interface EditorCoords {
@@ -45,19 +48,20 @@ export function formatPromptFooter(options: {
   effort?: string;
   quotaText?: string;
   user?: string;
+  pickerOpen?: boolean;
 }): string {
-  const width = Math.max(20, options.cols);
+  const width = Math.max(1, options.cols);
   const modelName = options.model ? getModelDisplayName(options.model) : 'Beurre';
   const effortTag = (options.effort || 'high').toLowerCase();
   const rightStatus = [options.user, modelName, effortTag, options.quotaText]
     .filter(Boolean)
     .join(` ${colors.dim}·${colors.reset} `);
-  const candidates = [
-    ['esc to cancel', 'tab complete', 'shift+tab effort'],
-    ['esc', 'tab complete', 'shift+tab'],
-    ['esc', 'tab', 'shift+tab'],
-    ['esc', 'tab'],
-    ['esc'],
+  const candidates = options.pickerOpen ? [
+    ['esc close', 'shift+tab effort'], ['shift+tab effort'], ['esc close'],
+  ] : [
+    ['enter send', 'tab complete', 'shift+tab effort'],
+    ['tab complete', 'shift+tab effort'],
+    ['enter send', 'tab complete'], ['enter send'],
   ];
 
   for (const parts of candidates) {
@@ -66,7 +70,12 @@ export function formatPromptFooter(options: {
       return columns(`${colors.dim}${left}${colors.reset}`, rightStatus, width);
     }
   }
-  return columns(`${colors.dim}esc${colors.reset}`, rightStatus, width);
+  // Keep hints whole on narrow terminals. Identity is secondary to the keys.
+  const compactHint = options.pickerOpen ? 'esc close' : 'enter send';
+  if (stringWidth(compactHint) + effortTag.length + 2 <= width) {
+    return columns(`${colors.dim}${compactHint}${colors.reset}`, effortTag, width);
+  }
+  return truncate(`${colors.dim}${compactHint}${colors.reset}`, width);
 }
 
 export function getWorkspaceFiles(cwd = process.cwd()): string[] {
@@ -204,6 +213,9 @@ export interface EditorState {
   savedDraft: string;
   autocompleteMatches: SlashCommandInfo[];
   selectedAutocompleteIdx: number;
+  autocompleteOpen: boolean;
+  autocompleteQuery?: string;
+  autocompletePageSize?: number;
   fileMatches?: FileMatchInfo[];
   selectedFileIdx?: number;
   isSearchingHistory?: boolean;
@@ -214,14 +226,23 @@ export interface EditorState {
   pasteBuffer: string;
 }
 
-export function syncSuggestions(s: EditorState): void {
-  if (s.buffer.startsWith('/')) {
-    s.autocompleteMatches = getPredictiveMatches(s.buffer);
+export function syncSuggestions(s: EditorState, reopen = false): void {
+  if (isCommandQuery(s.buffer)) {
+    if (s.autocompleteQuery !== s.buffer) {
+      s.selectedAutocompleteIdx = 0;
+      s.autocompleteOpen = true;
+    }
+    if (reopen) s.autocompleteOpen = true;
+    s.autocompleteQuery = s.buffer;
+    s.autocompleteMatches = s.autocompleteOpen ? getPredictiveMatches(s.buffer) : [];
+    s.selectedAutocompleteIdx = Math.max(0, Math.min(s.selectedAutocompleteIdx, s.autocompleteMatches.length - 1));
     s.fileMatches = undefined;
     s.selectedFileIdx = 0;
     return;
   }
   s.autocompleteMatches = [];
+  s.autocompleteOpen = false;
+  s.autocompleteQuery = undefined;
 
   // Check for @ file mentions
   const beforeCursor = s.buffer.slice(0, s.cursor);
@@ -253,6 +274,7 @@ export function createInitialEditorState(initialValue = '', historyLength = 0): 
     savedDraft: initialValue,
     autocompleteMatches: [],
     selectedAutocompleteIdx: 0,
+    autocompleteOpen: false,
     inPasteMode: false,
     pasteBuffer: '',
   };
@@ -266,12 +288,40 @@ export interface KeyResult {
   submittedValue?: string;
 }
 
+/** Literal paste insertion: normalize line endings, never execute pasted keys. */
+export function insertEditorPaste(state: EditorState, text: string): EditorState {
+  const s = { ...state };
+  const pasted = text.replace(/\r\n?/g, '\n').replace(/\0/g, '');
+  s.buffer = s.buffer.slice(0, s.cursor) + pasted + s.buffer.slice(s.cursor);
+  s.cursor += pasted.length;
+  syncSuggestions(s);
+  return s;
+}
+
+function dismissCommands(s: EditorState): void {
+  s.autocompleteOpen = false;
+  s.autocompleteMatches = [];
+}
+
+function acceptCommand(s: EditorState): boolean {
+  if (!s.autocompleteOpen || !isCommandQuery(s.buffer)) return false;
+  const selected = s.autocompleteMatches[s.selectedAutocompleteIdx];
+  if (!selected) return false;
+  s.buffer = selected.command + (selected.argsHint ? ' ' : '');
+  s.cursor = s.buffer.length;
+  syncSuggestions(s);
+  dismissCommands(s);
+  return true;
+}
+
 export function handleKeyStroke(
   state: EditorState,
   keyStr: string,
   history: string[] = []
 ): KeyResult {
   const s: EditorState = { ...state };
+  keyStr = keyStr.replace(/\0/g, '');
+  if (!keyStr) return { state: s, action: 'none' };
 
   // Handle bracketed paste start
   if (keyStr.includes('\x1b[200~')) {
@@ -441,14 +491,15 @@ export function handleKeyStroke(
       s.fileMatches = undefined;
       return { state: s, action: 'none' };
     }
-    if (s.autocompleteMatches.length > 0) {
-      s.autocompleteMatches = [];
+    if (s.autocompleteOpen) {
+      dismissCommands(s);
       return { state: s, action: 'none' };
     }
     if (s.buffer.length > 0) {
       s.buffer = '';
       s.cursor = 0;
-      s.autocompleteMatches = [];
+      dismissCommands(s);
+      s.autocompleteQuery = undefined;
       s.fileMatches = undefined;
       return { state: s, action: 'none' };
     }
@@ -473,8 +524,7 @@ export function handleKeyStroke(
   if (isAltEnter) {
     s.buffer = s.buffer.slice(0, s.cursor) + '\n' + s.buffer.slice(s.cursor);
     s.cursor++;
-    s.autocompleteMatches = [];
-    s.fileMatches = undefined;
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
@@ -503,47 +553,18 @@ export function handleKeyStroke(
     // If user ended line with backslash '\', turn it into a newline
     if (s.cursor > 0 && s.buffer[s.cursor - 1] === '\\') {
       s.buffer = s.buffer.slice(0, s.cursor - 1) + '\n' + s.buffer.slice(s.cursor);
-      s.autocompleteMatches = [];
-      s.fileMatches = undefined;
+      syncSuggestions(s);
       return { state: s, action: 'none' };
     }
 
-    // Complete on Enter. A prefix with exactly one match fills in
-    // the command and keeps the prompt open — the command may still
-    // take arguments the user has not typed yet. A prefix with
-    // several matches submits what was typed: silently running
-    // /think because you typed /t (or an alias named /t) is worse
-    // than no match. A command that already has arguments typed
-    // submits verbatim: completing here would silently discard
-    // everything after the command name.
-    if (s.autocompleteMatches.length === 1 && s.selectedAutocompleteIdx === 0) {
-      const selected = s.autocompleteMatches[0];
-      if (s.buffer === selected.command || s.buffer.includes(' ')) {
-        s.autocompleteMatches = [];
-        return { state: s, action: 'submit', submittedValue: s.buffer };
-      }
-      // Prefix only: complete to the command and stay in the prompt,
-      // because the command may take arguments not typed yet.
-      s.buffer = selected.command + ' ';
-      s.cursor = s.buffer.length;
-      s.autocompleteMatches = [];
+    // The highlighted partial command is an offer, never an execution.
+    // Exact commands, argument strings, and dismissed searches submit verbatim.
+    const exact = SLASH_COMMANDS.some((command) => command.command === s.buffer.toLowerCase());
+    if (!exact && acceptCommand(s)) {
       return { state: s, action: 'none' };
     }
-
+    dismissCommands(s);
     return { state: s, action: 'submit', submittedValue: s.buffer };
-  }
-
-  // Space key: If user typed slash command prefix, auto-correct to the selected
-  // match. Guarded on "no args typed yet" — otherwise `/grep foo bar` loses
-  // `foo` the moment a space is pressed after it.
-  if (keyStr === ' ' && s.buffer.startsWith('/') && !s.buffer.includes(' ') && s.autocompleteMatches.length > 0 && s.selectedAutocompleteIdx >= 0) {
-    const selected = s.autocompleteMatches[s.selectedAutocompleteIdx];
-    if (selected) {
-      s.buffer = selected.command + ' ';
-      s.cursor = s.buffer.length;
-      s.autocompleteMatches = [];
-      return { state: s, action: 'none' };
-    }
   }
 
   // Tab
@@ -568,20 +589,15 @@ export function handleKeyStroke(
       }
     }
 
-    // Same guard as Enter/Space: never clobber arguments already typed.
-    if (!s.buffer.includes(' ') && s.autocompleteMatches.length > 0 && s.selectedAutocompleteIdx >= 0) {
-      const selected = s.autocompleteMatches[s.selectedAutocompleteIdx];
-      if (selected) {
-        s.buffer = selected.command + (selected.argsHint ? ' ' : '');
-        s.cursor = s.buffer.length;
-        s.autocompleteMatches = [];
-        return { state: s, action: 'none' };
-      }
-    } else if (s.buffer.startsWith('/')) {
-      s.autocompleteMatches = getPredictiveMatches(s.buffer);
-      s.selectedAutocompleteIdx = 0;
+    if (acceptCommand(s)) return { state: s, action: 'none' };
+    if (s.buffer.startsWith('/')) {
+      // After Esc, the first Tab reopens; the next Tab accepts. Argument
+      // text is never replaced or indented by command completion.
+      syncSuggestions(s, true);
       return { state: s, action: 'none' };
     } else {
+      syncSuggestions(s, true);
+      if (s.fileMatches?.length) return { state: s, action: 'none' };
       // Indent 2 spaces
       s.buffer = s.buffer.slice(0, s.cursor) + '  ' + s.buffer.slice(s.cursor);
       s.cursor += 2;
@@ -595,13 +611,7 @@ export function handleKeyStroke(
       s.fileMatches = undefined;
       return { state: s, action: 'none' };
     }
-    if (s.autocompleteMatches.length > 0) {
-      s.autocompleteMatches = [];
-      return { state: s, action: 'none' };
-    }
-    s.buffer = '';
-    s.cursor = 0;
-    s.autocompleteMatches = [];
+    dismissCommands(s);
     return { state: s, action: 'none' };
   }
 
@@ -643,16 +653,24 @@ export function handleKeyStroke(
 
   // PageUp in autocomplete: \x1b[5~
   if (keyStr === '\x1b[5~') {
+    if (s.fileMatches?.length) {
+      s.selectedFileIdx = Math.max(0, (s.selectedFileIdx ?? 0) - (s.autocompletePageSize ?? 8));
+      return { state: s, action: 'none' };
+    }
     if (s.autocompleteMatches.length > 0) {
-      s.selectedAutocompleteIdx = Math.max(0, s.selectedAutocompleteIdx - 8);
+      s.selectedAutocompleteIdx = Math.max(0, s.selectedAutocompleteIdx - (s.autocompletePageSize ?? 8));
       return { state: s, action: 'none' };
     }
   }
 
   // PageDown in autocomplete: \x1b[6~
   if (keyStr === '\x1b[6~') {
+    if (s.fileMatches?.length) {
+      s.selectedFileIdx = Math.min(s.fileMatches.length - 1, (s.selectedFileIdx ?? 0) + (s.autocompletePageSize ?? 8));
+      return { state: s, action: 'none' };
+    }
     if (s.autocompleteMatches.length > 0) {
-      s.selectedAutocompleteIdx = Math.min(s.autocompleteMatches.length - 1, s.selectedAutocompleteIdx + 8);
+      s.selectedAutocompleteIdx = Math.min(s.autocompleteMatches.length - 1, s.selectedAutocompleteIdx + (s.autocompletePageSize ?? 8));
       return { state: s, action: 'none' };
     }
   }
@@ -695,6 +713,7 @@ export function handleKeyStroke(
     if (s.cursor > 0) {
       s.cursor--;
     }
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
@@ -702,12 +721,11 @@ export function handleKeyStroke(
   if (keyStr === '\x1b[C' || keyStr === '\x1bOC') {
     if (s.cursor < s.buffer.length) {
       s.cursor++;
+      syncSuggestions(s);
     } else if (s.autocompleteMatches.length > 0) {
       const selected = s.autocompleteMatches[s.selectedAutocompleteIdx];
       if (selected && selected.command.startsWith(s.buffer)) {
-        s.buffer = selected.command + (selected.argsHint ? ' ' : '');
-        s.cursor = s.buffer.length;
-        s.autocompleteMatches = [];
+        acceptCommand(s);
       }
     }
     return { state: s, action: 'none' };
@@ -721,6 +739,7 @@ export function handleKeyStroke(
     } else {
       s.cursor = getCursorFrom2DCoords(coords.lines, coords.lineIdx, 0);
     }
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
@@ -733,18 +752,21 @@ export function handleKeyStroke(
     } else {
       s.cursor = getCursorFrom2DCoords(coords.lines, coords.lineIdx, lineLen);
     }
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
   // Word left: Alt+Left (\x1b[1;3D, \x1b[1;5D, \x1bb)
   if (keyStr === '\x1b[1;3D' || keyStr === '\x1b[1;5D' || keyStr === '\x1bb') {
     s.cursor = findWordBoundaryLeft(s.buffer, s.cursor);
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
   // Word right: Alt+Right (\x1b[1;3C, \x1b[1;5C, \x1bf)
   if (keyStr === '\x1b[1;3C' || keyStr === '\x1b[1;5C' || keyStr === '\x1bf') {
     s.cursor = findWordBoundaryRight(s.buffer, s.cursor);
+    syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
@@ -807,13 +829,175 @@ export function handleKeyStroke(
 
   // Normal typing (printable characters)
   if (!keyStr.startsWith('\x1b') && keyStr.length >= 1) {
-    s.buffer = s.buffer.slice(0, s.cursor) + keyStr + s.buffer.slice(s.cursor);
-    s.cursor += keyStr.length;
+    const printable = keyStr.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+    s.buffer = s.buffer.slice(0, s.cursor) + printable + s.buffer.slice(s.cursor);
+    s.cursor += printable.length;
     syncSuggestions(s);
     return { state: s, action: 'none' };
   }
 
   return { state: s, action: 'none' };
+}
+
+export interface EditorFrame {
+  lines: string[];
+  cursorRow: number;
+  cursorCol: number;
+  pageSize: number;
+}
+
+// Render control characters as text, never as terminal instructions. Tabs in
+// pasted source remain tabs in the submitted buffer but occupy two screen cells.
+function displayInput(text: string): string {
+  return text.replace(/\t/g, '  ').replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+}
+
+function inputWindow(text: string, cursor: number, width: number): { text: string; col: number } {
+  const full = displayInput(text);
+  const cursorWidth = stringWidth(displayInput(text.slice(0, cursor)));
+  const chars = Array.from(full);
+  let start = 0;
+  let skipped = 0;
+  // Reserve a cell for the insertion cursor, including at the right edge.
+  while (cursorWidth - skipped > Math.max(0, width - 2) && start < chars.length) {
+    skipped += stringWidth(chars[start++]);
+  }
+  const left = start > 0 ? '…' : '';
+  return {
+    text: truncate(left + chars.slice(start).join(''), width),
+    col: Math.max(0, Math.min(width - 1, stringWidth(left) + cursorWidth - skipped)),
+  };
+}
+
+function titledRule(title: string, cols: number): string {
+  const label = truncate(title, Math.max(0, cols - 6));
+  return `${colors.mutedBox}╭─ ${label} ${'─'.repeat(Math.max(0, cols - stringWidth(label) - 5))}╮${colors.reset}`;
+}
+
+/** Pure, bounded frame geometry, shared by the real TTY path and regression tests. */
+export function formatEditorFrame(state: EditorState, options: EditorPromptOptions = {}): EditorFrame {
+  const cols = Math.max(1, Math.floor(options.cols || 80));
+  // Leave a row for the terminal's scroll boundary. Very short terminals still
+  // get the active input line, with decoration yielding to useful content.
+  const height = Math.max(1, Math.floor(options.rows || 24) - 1);
+  const lines: string[] = [];
+  let cursorRow = 0;
+  let cursorCol = 1;
+  let pageSize = 8;
+  const rule = `${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`;
+  const footer = () => formatPromptFooter({ ...options, cols, pickerOpen: state.autocompleteOpen || !!state.fileMatches?.length });
+
+  if (state.isSearchingHistory) {
+    const query = state.historySearchQuery ?? '';
+    const matches = state.historySearchMatches ?? [];
+    const index = state.historySearchMatchIdx ?? 0;
+    const prefix = 'search: ';
+    const view = inputWindow(query, query.length, Math.max(1, cols - prefix.length));
+    lines.push(truncate(`${colors.butterGold}${prefix}${colors.reset}${view.text}`, cols));
+    cursorCol = Math.min(cols, prefix.length + view.col + 1);
+    if (height >= 2) lines.push(truncate(`${matches.length ? index + 1 : 0}/${matches.length} ${displayInput(matches[index] ?? 'No history matches')}`, cols));
+    if (height >= 3) lines.push(truncate(`${colors.dim}${cols >= 48 ? 'Enter/Tab accept · Ctrl+R next · Esc cancel' : 'Enter accept · Esc cancel'}${colors.reset}`, cols));
+  } else if (state.buffer.includes('\n')) {
+    const coords = getBuffer2DCoords(state.buffer, state.cursor);
+    if (state.fileMatches?.length) {
+      const picker = formatSuggestionPicker({
+        cols,
+        maxRows: Math.min(6, Math.max(0, height - 2)),
+        title: 'Files',
+        selectedIndex: state.selectedFileIdx ?? 0,
+        items: state.fileMatches.map((file) => ({
+          label: '@' + file.path, description: file.isDir ? 'directory' : 'file', category: 'Files',
+        })),
+      });
+      lines.push(...picker.lines);
+      pageSize = picker.pageSize;
+    }
+    const promptHeight = height - lines.length;
+    const framed = promptHeight >= 5 && cols >= 12;
+    const hasFooter = promptHeight >= 4;
+    const visible = Math.max(1, promptHeight - (framed ? 2 : 0) - (hasFooter ? 1 : 0));
+    const window = listWindow(coords.lines, visible, coords.lineIdx);
+    const digits = coords.lines.length.toString().length;
+    if (framed) lines.push(titledRule(`Prompt · ${window.start + 1}–${window.end}/${coords.lines.length} lines`, cols));
+    window.items.forEach((line, index) => {
+      const actualIndex = window.start + index;
+      const active = actualIndex === coords.lineIdx;
+      const prefix = `${String(actualIndex + 1).padStart(digits)} ${active ? '❯' : ' '} `;
+      const innerWidth = cols - (framed ? 4 : 0);
+      const view = inputWindow(line, active ? coords.colIdx : 0, Math.max(1, innerWidth - stringWidth(prefix)));
+      const content = `${colors.dim}${prefix}${colors.reset}${view.text}`;
+      if (active) {
+        cursorRow = lines.length;
+        cursorCol = Math.min(cols, (framed ? 2 : 0) + stringWidth(prefix) + view.col + 1);
+      }
+      lines.push(framed ? `${colors.mutedBox}│${colors.reset} ${fit(content, innerWidth)} ${colors.mutedBox}│${colors.reset}` : truncate(content, cols));
+    });
+    if (framed) lines.push(`${colors.mutedBox}╰${'─'.repeat(cols - 2)}╯${colors.reset}`);
+    if (hasFooter) lines.push(footer());
+  } else {
+    const hasFooter = height >= 3;
+    const pickerOpen = state.autocompleteOpen || !!state.fileMatches?.length;
+    // Decorative rules must not steal rows from a short picker viewport.
+    const hasRules = height >= (pickerOpen ? 14 : 8);
+    const baseHeight = 1 + (hasFooter ? 1 : 0) + (hasRules ? 2 : 0);
+    const extraRows = Math.max(0, height - baseHeight);
+    const exact = SLASH_COMMANDS.some((command) => command.command === state.buffer.toLowerCase());
+    if (state.autocompleteOpen || state.fileMatches?.length) {
+      const isFiles = !!state.fileMatches?.length;
+      const picker = formatSuggestionPicker({
+        cols,
+        maxRows: Math.min(10, extraRows),
+        title: isFiles ? 'Files' : 'Commands',
+        selectedIndex: isFiles ? (state.selectedFileIdx ?? 0) : state.selectedAutocompleteIdx,
+        enterSubmits: !isFiles && exact,
+        items: isFiles ? state.fileMatches!.map((file) => ({
+          label: '@' + file.path,
+          description: file.isDir ? 'directory' : 'file',
+          category: 'Files',
+        })) : state.autocompleteMatches.map((command) => ({
+          label: command.command, description: command.description,
+          usage: command.argsHint, category: command.category,
+        })),
+      });
+      lines.push(...picker.lines);
+      pageSize = picker.pageSize;
+    } else if (extraRows > 0 && /^\/\S+\s/.test(state.buffer)) {
+      const token = state.buffer.split(/\s/, 1)[0].toLowerCase();
+      const command = SLASH_COMMANDS.find((item) => item.command === token);
+      if (command) {
+        const usage = `Usage: ${command.command}${command.argsHint ? ` ${command.argsHint}` : ''}`;
+        const detail = cols >= 80 ? ` · ${command.category} · ${command.description}` : '';
+        lines.push(truncate(`${colors.dim}${usage}${detail}${colors.reset}`, cols));
+      }
+    }
+    if (hasRules) lines.push(rule);
+    cursorRow = lines.length;
+    const prefix = `${colors.butterGold}${colors.bold}>${colors.reset} `;
+    const textWidth = Math.max(1, cols - 2);
+    const view = inputWindow(state.buffer, state.cursor, textWidth);
+    cursorCol = Math.min(cols, 3 + view.col);
+    let content = view.text;
+    if (!state.buffer) {
+      const hint = cols >= 40 ? 'Type a prompt or / for commands' : 'Message or /';
+      content = `${colors.darkGray}${truncate(hint, textWidth)}${colors.reset}`;
+    } else if (state.autocompleteOpen && state.cursor === state.buffer.length && isCommandQuery(state.buffer)) {
+      const selected = state.autocompleteMatches[state.selectedAutocompleteIdx]?.command;
+      if (selected?.startsWith(state.buffer) && view.text === state.buffer) {
+        content += `${colors.dim}${truncate(selected.slice(state.buffer.length), Math.max(0, textWidth - stringWidth(content)))}${colors.reset}`;
+      }
+    }
+    lines.push(truncate(`${prefix}${content}`, cols));
+    if (hasRules) lines.push(rule);
+    if (hasFooter) lines.push(footer());
+  }
+  return { lines, cursorRow, cursorCol, pageSize };
+}
+
+/** Erase, frame, and final cursor motion belong to the same stdout write. */
+export function formatEditorRepaint(frame: EditorFrame, previous?: EditorFrame): string {
+  const erase = previous ? `${previous.cursorRow > 0 ? `\x1b[${previous.cursorRow}A` : ''}\r\x1b[J` : '\r';
+  const up = frame.lines.length - 1 - frame.cursorRow;
+  return erase + frame.lines.join('\r\n') + (up > 0 ? `\x1b[${up}A` : '') + `\x1b[${frame.cursorCol}G`;
 }
 
 export class BeurreEditor {
@@ -844,8 +1028,10 @@ export class BeurreEditor {
     return new Promise<string>((resolve) => {
       let state = createInitialEditorState(options.initialValue ?? '', this.history.length);
       let currentEffort = options.effort || 'high';
-      let lastRenderedLinesCount = 0;
-      let lastCursorRow = 0;
+      let lastFrame: EditorFrame | undefined;
+      let settled = false;
+      const decoder = new TerminalInputDecoder();
+      let inputTimer: ReturnType<typeof setTimeout> | undefined;
 
       const stdin = process.stdin;
       const stdout = process.stdout;
@@ -865,6 +1051,8 @@ export class BeurreEditor {
       }
 
       const cleanup = () => {
+        settled = true;
+        clearTimeout(inputTimer);
         if (stdout.removeListener) {
           stdout.removeListener('resize', onResize);
         }
@@ -876,315 +1064,73 @@ export class BeurreEditor {
       };
 
       const clearBox = () => {
-        if (lastRenderedLinesCount > 0) {
-          if (lastCursorRow > 0) {
-            stdout.write(`\x1b[${lastCursorRow}A`);
-          }
-          stdout.write('\r');
-          for (let i = 0; i < lastRenderedLinesCount; i++) {
-            stdout.write('\x1b[2K');
-            if (i < lastRenderedLinesCount - 1) {
-              stdout.write('\x1b[1B');
-            }
-          }
-          if (lastRenderedLinesCount > 1) {
-            stdout.write(`\x1b[${lastRenderedLinesCount - 1}A`);
-          }
-          stdout.write('\r');
+        if (lastFrame) {
+          stdout.write(`${lastFrame.cursorRow > 0 ? `\x1b[${lastFrame.cursorRow}A` : ''}\r\x1b[J`);
+          lastFrame = undefined;
         }
       };
 
+      const frameOptions = (): EditorPromptOptions => ({
+        ...options,
+        cols: options.cols || stdout.columns || 80,
+        rows: options.rows || stdout.rows || 24,
+        effort: currentEffort,
+      });
+
       const render = () => {
-        const cols = options.cols || Math.max(20, stdout.columns || 80);
-        const stripAnsi = (str: string) => str.replace(/\x1b\[[0-9;]*m/g, '');
-
-        clearBox();
-
-        const lines = state.buffer.split('\n');
-        const coords = getBuffer2DCoords(state.buffer, state.cursor);
-        const isMultiLine = lines.length > 1;
-
-        // One line of a box: fit to the inner width, pad, and frame. The old
-        // version hand-rolled an ANSI-aware scanner to do this and used
-        // stripAnsi().length, which miscounts wide characters.
-        const formatBoxLine = (content: string, borderColor = colors.mutedBox): string => {
-          const maxInner = Math.max(10, cols - 4);
-          const text = fit(content, maxInner);
-          return `${borderColor}│${colors.reset} ${text} ${borderColor}│${colors.reset}`;
-        };
-
-        // Ghost text for completion on line 0
-        let ghostText = '';
-        if (state.buffer.startsWith('/') && state.autocompleteMatches.length > 0 && coords.lineIdx === 0) {
-          const topMatch = state.autocompleteMatches[state.selectedAutocompleteIdx]?.command ?? '';
-          if (topMatch.startsWith(lines[0]) && topMatch.length > lines[0].length) {
-            ghostText = topMatch.slice(lines[0].length);
-          }
-        }
-
-        const drawnLines: string[] = [];
-        let targetRow = 0;
-        let targetCol = 1;
-
-        if (state.isSearchingHistory) {
-          drawnLines.push(`${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`);
-          const q = state.historySearchQuery || '';
-          const matches = state.historySearchMatches || [];
-          const matchIdx = state.historySearchMatchIdx ?? 0;
-          const currMatch = matches[matchIdx] ?? '';
-          const countInfo = matches.length > 0 ? ` [${matchIdx + 1}/${matches.length}]` : ' [0/0]';
-          const searchLine = `${colors.butterGold}(reverse-i-search)\`${colors.bold}${colors.white}${q}${colors.reset}${colors.butterGold}\`${colors.dim}${countInfo}:${colors.reset} ${colors.white}${currMatch}${colors.reset}`;
-          drawnLines.push(truncate(searchLine, cols));
-          drawnLines.push(`${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`);
-          const modelName = options.model ? getModelDisplayName(options.model) : 'Beurre';
-          const statusRow = columns(
-            `${colors.dim}Enter/Tab accept  •  Ctrl+R next  •  Esc cancel${colors.reset}`,
-            modelName,
-            cols,
-          );
-          drawnLines.push(statusRow);
-          targetRow = 1;
-          targetCol = Math.min(cols, 19 + stringWidth(q));
-        } else if (isMultiLine) {
-          const maxLineNumDigits = lines.length.toString().length;
-          const headerTitle = ` Multi-line Prompt (Shift+Enter newline • Enter send) `;
-          const topFill = Math.max(0, cols - headerTitle.length - 3);
-          drawnLines.push(
-            `${colors.mutedBox}╭──${colors.dim}${headerTitle}${colors.reset}${colors.mutedBox}${'─'.repeat(topFill)}╮${colors.reset}`
-          );
-
-          lines.forEach((l, idx) => {
-            const numStr = (idx + 1).toString().padStart(maxLineNumDigits, ' ');
-            const arrow = idx === coords.lineIdx ? `${colors.butterGold}❯${colors.reset}` : ' ';
-            const ghost = idx === 0 ? `${colors.dim}${ghostText}${colors.reset}` : '';
-            const lineContent = `${colors.darkGray}${numStr} │${colors.reset} ${arrow} ${l}${ghost}`;
-            drawnLines.push(formatBoxLine(lineContent, colors.mutedBox));
-          });
-
-          drawnLines.push(`${colors.mutedBox}╰${'─'.repeat(cols - 2)}╯${colors.reset}`);
-          targetRow = 1 + coords.lineIdx;
-          targetCol = 2 + maxLineNumDigits + 3 + 2 + stringWidth((lines[coords.lineIdx] ?? '').slice(0, coords.colIdx));
-        } else {
-          // OMP / Claude Code Prompt Bar with top line, input line, divider, and bottom status bar
-          drawnLines.push(`${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`);
-
-          const promptPrefix = `${colors.butterGold}${colors.bold}>${colors.reset} `;
-          const isBufferEmpty = state.buffer === '';
-          if (isBufferEmpty) {
-            // Drop the parenthetical rather than truncating mid-word; the old
-            // `cols >= 56` switch hard-cut to a different sentence instead.
-            const avail = Math.max(4, cols - 3);
-            const full = 'Type a prompt or / for commands (Shift+Enter newline)';
-            const hint = stringWidth(full) <= avail ? full : 'Type a prompt or / for commands';
-            const placeholder = `${colors.darkGray}${truncate(hint, avail)}${colors.reset}`;
-            drawnLines.push(`${promptPrefix}${placeholder}`);
-            targetRow = 1;
-            targetCol = 3;
-          } else {
-            const maxTextCols = Math.max(5, cols - 4);
-            const cur = Math.max(0, Math.min(coords.colIdx, state.buffer.length));
-            const buf = state.buffer;
-            let displayBuf = buf;
-            let visualCol = stringWidth(buf.slice(0, cur));
-
-            if (stringWidth(buf) > maxTextCols) {
-              if (cur < maxTextCols - 1) {
-                displayBuf = buf.slice(0, maxTextCols - 1) + '…';
-                visualCol = stringWidth(buf.slice(0, cur));
-              } else if (cur > buf.length - (maxTextCols - 1)) {
-                const startIdx = buf.length - (maxTextCols - 1);
-                displayBuf = '…' + buf.slice(startIdx);
-                visualCol = 1 + stringWidth(buf.slice(startIdx, cur));
-              } else {
-                const windowSize = maxTextCols - 2;
-                const startIdx = cur - Math.floor(windowSize / 2);
-                const endIdx = startIdx + windowSize;
-                displayBuf = '…' + buf.slice(startIdx, endIdx) + '…';
-                visualCol = 1 + stringWidth(buf.slice(startIdx, cur));
-              }
-            }
-            const ghost = stringWidth(buf) <= maxTextCols ? `${colors.dim}${ghostText}${colors.reset}` : '';
-            drawnLines.push(truncate(`${promptPrefix}${colors.bold}${colors.white}${displayBuf}${colors.reset}${ghost}`, cols));
-            targetRow = 1;
-            targetCol = Math.max(3, Math.min(cols, 3 + visualCol));
-          }
-
-          drawnLines.push(`${colors.mutedBox}${'─'.repeat(cols)}${colors.reset}`);
-
-          drawnLines.push(formatPromptFooter({
-            cols,
-            model: options.model,
-            effort: currentEffort,
-            quotaText: options.quotaText,
-            user: options.user,
-          }));
-
-          // Autocomplete floating box with smooth scrolling
-          if (state.autocompleteMatches.length > 0) {
-            const maxDisplay = 8;
-            const totalMatches = state.autocompleteMatches.length;
-
-            let scrollOffset = 0;
-            if (state.selectedAutocompleteIdx >= maxDisplay) {
-              scrollOffset = state.selectedAutocompleteIdx - maxDisplay + 1;
-            }
-            if (scrollOffset > totalMatches - maxDisplay) {
-              scrollOffset = Math.max(0, totalMatches - maxDisplay);
-            }
-
-            const visibleMatches = state.autocompleteMatches.slice(scrollOffset, scrollOffset + maxDisplay);
-            // The box spans exactly the terminal width — the same
-            // `cols` the prompt bars above use — so its borders
-            // line up with them instead of stopping a column short.
-            const inner = Math.max(12, cols - 2);
-            const countTag = ` [${state.selectedAutocompleteIdx + 1}/${totalMatches}]`;
-            const head = truncate(
-              `${colors.mutedBox}╭─${colors.reset} ${colors.bold}Commands${colors.reset}${colors.dim}${countTag}${colors.reset}`,
-              inner,
-            );
-            const headerRow = Math.max(0, inner - stringWidth(head) - 1);
-            drawnLines.push(`${head} ${colors.mutedBox}${'─'.repeat(headerRow)}╮${colors.reset}`);
-            // Reserve a fixed label column so descriptions form a clean left
-            // edge; `columns()` right-aligns its second half, which ragged
-            // every description at wide widths. The label takes at most
-            // half the inner width, and the row's own gaps (`  ❯ `,
-            // two spaces, plus the box's border and padding) eat six
-            // columns, so the description never wraps mid-word.
-            const labelCol = Math.min(
-              Math.max(12, ...visibleMatches.map((m) => stringWidth(m.command) + (m.argsHint ? m.argsHint.length + 1 : 0))),
-              Math.floor((inner - 2) / 2),
-            );
-            // The description budget: the row is `  ❯ ` + label
-            // + two spaces + description, framed by the box border
-            // and a padding space on each side. Truncate to what
-            // actually remains so no row can overrun the right
-            // border at any width.
-            const descCol = Math.max(4, cols - 8 - labelCol);
-            visibleMatches.forEach((m, idx) => {
-              const actualIdx = scrollOffset + idx;
-              const isSelected = actualIdx === state.selectedAutocompleteIdx;
-              const pointer = isSelected ? `${colors.butterGold}❯${colors.reset}` : ' ';
-              const hint = m.argsHint ? ` ${colors.dim}${m.argsHint}${colors.reset}` : '';
-              const cmdText = isSelected
-                ? `${colors.bold}${colors.butterGold}${m.command}${colors.reset}${hint}`
-                : `${colors.bold}${colors.butterCream}${m.command}${colors.reset}${hint}`;
-              const label = padTo(cmdText, labelCol);
-              drawnLines.push(formatBoxLine(`  ${pointer} ${label}  ${truncate(m.description, descCol)}`, colors.mutedBox));
-            });
-
-            if (scrollOffset + maxDisplay < totalMatches) {
-              const remaining = totalMatches - (scrollOffset + maxDisplay);
-              drawnLines.push(formatBoxLine(truncate(`    ${colors.dim}▼ ${remaining} more below${colors.reset}`, inner), colors.mutedBox));
-            }
-            drawnLines.push(`${colors.mutedBox}╰${'─'.repeat(Math.max(0, cols - 2))}╯${colors.reset}`);
-          } else if (state.fileMatches && state.fileMatches.length > 0) {
-            const maxDisplay = 8;
-            const totalFiles = state.fileMatches.length;
-            let scrollOffset = 0;
-            const selIdx = state.selectedFileIdx ?? 0;
-            if (selIdx >= maxDisplay) {
-              scrollOffset = selIdx - maxDisplay + 1;
-            }
-            if (scrollOffset > totalFiles - maxDisplay) {
-              scrollOffset = Math.max(0, totalFiles - maxDisplay);
-            }
-
-            const visibleFiles = state.fileMatches.slice(scrollOffset, scrollOffset + maxDisplay);
-            const inner = Math.max(12, cols - 2);
-            const countTag = ` [${selIdx + 1}/${totalFiles}]`;
-            const head = truncate(
-              `${colors.mutedBox}╭─${colors.reset} ${colors.bold}Files${colors.reset}${colors.dim}${countTag}${colors.reset}`,
-              inner,
-            );
-            const headerRow = Math.max(0, inner - stringWidth(head) - 1);
-            drawnLines.push(`${head} ${colors.mutedBox}${'─'.repeat(headerRow)}╮${colors.reset}`);
-
-            const labelCol = Math.min(
-              Math.max(12, ...visibleFiles.map((f) => stringWidth(f.path) + 3)),
-              Math.floor((inner - 2) / 2),
-            );
-            const descCol = Math.max(4, cols - 8 - labelCol);
-            visibleFiles.forEach((f, idx) => {
-              const actualIdx = scrollOffset + idx;
-              const isSelected = actualIdx === selIdx;
-              const pointer = isSelected ? `${colors.butterGold}❯${colors.reset}` : ' ';
-              const icon = f.isDir ? '📁 ' : '📄 ';
-              const text = isSelected
-                ? `${colors.bold}${colors.butterGold}${f.path}${colors.reset}`
-                : `${colors.butterCream}${f.path}${colors.reset}`;
-              const label = padTo(`${icon}${text}`, labelCol);
-              const tag = f.isDir ? `${colors.dim}directory${colors.reset}` : `${colors.dim}file${colors.reset}`;
-              drawnLines.push(formatBoxLine(`  ${pointer} ${label}  ${truncate(tag, descCol)}`, colors.mutedBox));
-            });
-
-            if (scrollOffset + maxDisplay < totalFiles) {
-              const remaining = totalFiles - (scrollOffset + maxDisplay);
-              drawnLines.push(formatBoxLine(truncate(`    ${colors.dim}▼ ${remaining} more below${colors.reset}`, inner), colors.mutedBox));
-            }
-            drawnLines.push(`${colors.mutedBox}╰${'─'.repeat(Math.max(0, cols - 2))}╯${colors.reset}`);
-          }
-        }
-
-        // Write all lines in ONE write. Two writes per frame let the
-        // erase of the next render race the tail of this one: the
-        // terminal can still be emitting the last line when the
-        // move-up arrives, so the erase lands a line too low and the
-        // line that was being written survives — the "same line shows
-        // up twice" report. One write is atomic per chunk on the pty.
-        stdout.write(drawnLines.join('\n'));
-        lastRenderedLinesCount = drawnLines.length;
-
-        // Position cursor exactly at targetRow and targetCol
-        const linesToMoveUp = (drawnLines.length - 1) - targetRow;
-        if (linesToMoveUp > 0) {
-          stdout.write(`\x1b[${linesToMoveUp}A`);
-        }
-        stdout.write(`\x1b[${targetCol}G`);
-        lastCursorRow = targetRow;
+        if (settled) return;
+        const frame = formatEditorFrame(state, frameOptions());
+        state.autocompletePageSize = frame.pageSize;
+        stdout.write(formatEditorRepaint(frame, lastFrame));
+        lastFrame = frame;
       };
 
       render();
 
-      const onData = (chunk: Buffer) => {
-        const str = chunk.toString('utf-8');
-        const res = handleKeyStroke(state, str, this.history);
-        state = res.state;
-
-        if (res.action === 'clear_screen') {
-          stdout.write('\x1b[2J\x1b[H');
-          stdout.write(banner(BEURRE_VERSION, options.model || 'glm-5-3-flash', process.cwd(), currentEffort) + '\n\n');
-          lastRenderedLinesCount = 0;
-          lastCursorRow = 0;
-          render();
-          return;
+      const applyEvents = (events: TerminalInputEvent[]) => {
+        if (settled || events.length === 0) return;
+        for (const event of events) {
+          if (event.type === 'paste') {
+            state = insertEditorPaste(state, event.value);
+            continue;
+          }
+          if (event.value === '\x1b[5~' || event.value === '\x1b[6~') {
+            // Text and a page key can arrive together, before the next render.
+            state.autocompletePageSize = formatEditorFrame(state, frameOptions()).pageSize;
+          }
+          const res = handleKeyStroke(state, event.value, this.history);
+          state = res.state;
+          if (res.action === 'clear_screen') {
+            stdout.write('\x1b[2J\x1b[H' + banner(BEURRE_VERSION, options.model || 'glm-5-3-flash', process.cwd(), currentEffort) + '\r\n\r\n');
+            lastFrame = undefined;
+          } else if (res.action === 'effort_cycle') {
+            const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+            const curIdx = efforts.indexOf(currentEffort.toLowerCase());
+            currentEffort = efforts[(curIdx + 1) % efforts.length];
+            options.onCycleEffort?.(currentEffort);
+          } else if (res.action === 'submit') {
+            cleanup();
+            clearBox();
+            this.addHistory(res.submittedValue ?? state.buffer);
+            resolve(res.submittedValue ?? state.buffer);
+            return;
+          } else if (res.action === 'exit' || res.action === 'abort') {
+            cleanup();
+            clearBox();
+            options.onAbort?.();
+            resolve('/exit');
+            return;
+          }
         }
-
-        if (res.action === 'effort_cycle') {
-          const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-          const curIdx = efforts.indexOf(currentEffort.toLowerCase());
-          currentEffort = efforts[(curIdx + 1) % efforts.length];
-          options.onCycleEffort?.(currentEffort);
-          render();
-          return;
-        }
-
-        if (res.action === 'submit') {
-          cleanup();
-          clearBox();
-          this.addHistory(res.submittedValue ?? state.buffer);
-          resolve(res.submittedValue ?? state.buffer);
-          return;
-        }
-
-        if (res.action === 'exit' || res.action === 'abort') {
-          cleanup();
-          clearBox();
-          options.onAbort?.();
-          resolve('/exit');
-          return;
-        }
-
         render();
+      };
+
+      const onData = (chunk: Buffer) => {
+        clearTimeout(inputTimer);
+        applyEvents(decoder.feed(chunk));
+        if (!settled && decoder.needsFlush) {
+          inputTimer = setTimeout(() => applyEvents(decoder.flush()), 30);
+        }
       };
 
       stdin.on('data', onData);

@@ -1,5 +1,5 @@
-import { b, colors } from './theme.ts';
-import { box, padTo, stringWidth, termWidth } from './layout.ts';
+import { colors } from './theme.ts';
+import { box, fit, stringWidth, termWidth } from './layout.ts';
 
 export interface SlashCommandInfo {
   command: string;
@@ -512,13 +512,52 @@ export const SLASH_COMMANDS: SlashCommandInfo[] = [
   },
 ];
 
+// A useful first page, independent of the catalog's implementation order.
+const EVERYDAY_COMMANDS = [
+  '/help', '/models', '/effort', '/new', '/resume', '/diff', '/compact', '/sessions',
+  '/history', '/undo', '/copy', '/export', '/clear', '/exit', '/menu', '/boost',
+];
+
+export function isCommandQuery(input: string): boolean {
+  return /^\/[^\s]*$/.test(input);
+}
+
+/** Only search the command token. Arguments and multiline drafts are literal. */
 export function getPredictiveMatches(input: string): SlashCommandInfo[] {
-  const trimmed = input.trim();
-  if (!trimmed.startsWith('/')) {
-    return [];
+  if (!isCommandQuery(input)) return [];
+  const query = input.slice(1).toLowerCase();
+  const priority = (command: string) => {
+    const index = EVERYDAY_COMMANDS.indexOf(command);
+    return index < 0 ? EVERYDAY_COMMANDS.length : index;
+  };
+  const ranked: { command: SlashCommandInfo; rank: number; distance: number }[] = [];
+  for (const command of SLASH_COMMANDS) {
+    const name = command.command.slice(1);
+    let rank = -1;
+    let distance = 0;
+    if (!query || name === query) rank = 0;
+    else if (name.startsWith(query)) rank = 1;
+    else if (name.includes(query)) rank = 2;
+    else if (query.length >= 3) {
+      const edits = editDistance(query, name);
+      let at = 0;
+      for (const char of name) if (char === query[at]) at++;
+      if (edits <= Math.max(1, Math.floor(query.length / 4))) {
+        rank = 3;
+        distance = edits;
+      } else if (at === query.length) {
+        rank = 3;
+        distance = name.length - query.length + 2;
+      }
+    }
+    if (rank < 0 && query.length >= 2 &&
+        `${command.description} ${command.category}`.toLowerCase().includes(query)) rank = 4;
+    if (rank >= 0) ranked.push({ command, rank, distance });
   }
-  const token = trimmed.split(' ')[0].toLowerCase();
-  return SLASH_COMMANDS.filter((sc) => sc.command.startsWith(token));
+  ranked.sort((a, b) => a.rank - b.rank || a.distance - b.distance ||
+    priority(a.command.command) - priority(b.command.command) ||
+    a.command.command.localeCompare(b.command.command));
+  return ranked.map(({ command }) => command);
 }
 
 /**
@@ -576,7 +615,7 @@ export function formatPredictiveHints(matches: SlashCommandInfo[], width: number
 
   const shown = matches.slice(0, 10);
   const widest = Math.max(...shown.map((m) => stringWidth(`${m.command}${m.argsHint ? ` ${m.argsHint}` : ''}`)));
-  const descCol = Math.min(30, widest + 2);
+  const descCol = Math.min(30, widest + 2, Math.floor((width - 4) / 3));
   // Two columns need room for both. Below that, stacking the description under
   // its command is the only layout that stays readable instead of squeezing
   // the description into a two-character gutter.
@@ -588,7 +627,7 @@ export function formatPredictiveHints(matches: SlashCommandInfo[], width: number
     if (stacked) {
       return [label, `${' '.repeat(2)}${colors.gray}${m.description}${colors.reset}`];
     }
-    return `${padTo(label, descCol)}${colors.gray}${m.description}${colors.reset}`;
+    return `${fit(label, Math.max(1, descCol - 2))}  ${colors.gray}${m.description}${colors.reset}`;
   }).flat();
 
   if (matches.length > shown.length) {
